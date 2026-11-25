@@ -1,0 +1,17 @@
+node_modules/
+dist/
+dist-ssr/
+*.log
+logs/
+apps/api/.env
+apps/api/.env.*
+!apps/api/.env.example
+document/
+*.dump
+*.dump.custom
+.DS_Store
+.idea/
+.vscode/
+*.local
+__pycache__/
+*.pyc

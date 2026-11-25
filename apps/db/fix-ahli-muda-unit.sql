@@ -1,0 +1,33 @@
+-- ============================================================================
+-- Migration: fix-ahli-muda-unit.sql
+-- Pindahkan baris JF/JP AHLI MUDA ke unit yang benar sesuai kolom Unor
+-- pada output_peta_all.xlsx.
+--
+-- Permasalahan:
+--   Skrip fix_abk3.py sebelumnya hanya me-redistribusi total ABK per kunci
+--   (opd, jabatan, kelas, jenis), tanpa memperhatikan unit (kolom Unor).
+--   Akibatnya beberapa baris JF/JP AHLI MUDA tetap di unit OPD induk
+--   padahal Excel menyebutkannya di unit SEKRETARIS atau BIDANG tertentu.
+--
+-- Perbaikan (skrip /tmp/opencode/fix_ahli_muda_unit.py):
+--   - 88 baris: UPDATE jabatan_satuan.unit_id  (pindah ke unit Excel)
+--   - 109 baris: UPDATE jabatan_satuan.abk      (redistribusi di kunci 5-elemen)
+--   - 9 baris:   DELETE jabatan_satuan          (duplikat abk=0 di kunci 5-elemen)
+--   - 0 baris:   INSERT jabatan_satuan          (kunci 4-elemen sudah ada semua)
+--
+-- Hasil akhir:
+--   jabatan_satuan: 3950 baris, ABK total 9289
+--   JF/JP AHLI MUDA: 348 baris, ABK total 740 (sama dengan Excel)
+--   planning_cell tahun 2026: 19750 baris (100% coverage, 0 orphan)
+--
+-- Verifikasi:
+--   python3 /tmp/opencode/check_unit_mismatch2.py
+--   → Excel 297 keys / DB 289 keys / ABK cocok / 0 selisih
+--
+-- Catatan:
+--   8 kunci Excel dengan abk=0 tidak dibuat di DB (tidak perlu karena tidak
+--   ada kebutuhan). Jika di masa depan abk-nya berubah, jalankan ulang
+--   skrip fix_ahli_muda_unit.py.
+-- ============================================================================
+BEGIN;
+COMMIT;

@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #30a5ff;
+  --color-primary-dark: #1f93ea;
+  --color-canvas: #f5f7fa;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    @apply bg-canvas text-slate-800;
+    font-family: var(--font-sans);
+  }
+  /* Number inputs: hide spinners, keep tabular digits */
+  input[type="number"]::-webkit-outer-spin-button,
+  input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield;
+    font-variant-numeric: tabular-nums;
+  }
+  /* Dialog defaults */
+  dialog {
+    color: inherit;
+  }
+  dialog::backdrop {
+    background: rgb(15 23 42 / 0.45);
+    backdrop-filter: blur(2px);
+  }
+  dialog:not([open]) {
+    display: none;
+  }
+}
+
+/* Thin scrollbars for table areas */
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+.scroll-thin::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 8px;
+}
+.scroll-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* v3.0: virtualisasi native — browser melewati layout/paint baris di luar viewport.
+   Aman untuk tabel dengan sticky header + colgroup (tidak mengubah struktur DOM). */
+.scroll-thin tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 30px;
+}

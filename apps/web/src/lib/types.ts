@@ -1,0 +1,172 @@
+export type Role = 'admin' | 'operator';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  nama: string;
+  role: Role;
+  opdIds?: string[];
+}
+
+export interface PlanningOpd {
+  id: string;
+  kode?: string;
+  nama: string;
+  is_aggregate?: boolean;
+}
+
+/** v3.4: satu grup pengelompokan jabatan pada sebuah OPD. */
+export interface PlanningGroupOrder {
+  groupKey: string;
+  nama: string;
+  jumlahJabatan: number;
+  /** null = belum pernah diatur admin; memakai urutan asli Excel. */
+  urutan: number | null;
+  urutanDefault: number;
+}
+
+export interface PlanningRow {
+  jabatanSatuanId: string;
+  opdId: string;
+  opdName: string;
+  unitId?: string | null;
+  unit: string;
+  unitLevel?: number;
+  parentUnitId?: string | null;
+  isInduk?: boolean;
+  jabatan: string;
+  kelas: string;
+  jenis: 'Struktural' | 'Fungsional' | 'Pelaksana' | string;
+  abk: number;
+  no?: number | null;
+  urutGrup?: number;
+  /** v3.4: identitas grup & urutan hasil pengaturan admin (drag / naik-turun). */
+  groupKey?: string | null;
+  groupUrutan?: number | null;
+  isAuto?: boolean;
+  cpns: number;
+  pns: number;
+  pppk: number;
+  bezettingTotal: number;
+  asnCount?: number;
+  totalKebutuhan5Tahun?: number;
+  kebutuhanAkhir?: number;
+  prioritas: number | null;
+  cells: {
+    pensiun: number;
+    kebutuhan: number;
+    prioritas: number | null;
+    source: string;
+    pensiunSource?: string;
+    kebutuhanSource?: string;
+  }[];
+}
+
+export interface SimpegQueueStatus {
+  pending: number;
+  processing: number;
+  done: number;
+  failed: number;
+  total: number;
+  estimatedMinutes: number;
+  lastProcessedAt: string | null;
+}
+
+/** v2.5: Progress agregat (panel progress bar) */
+export interface SimpegProgress {
+  total: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  pending: number;
+  pct: number;
+  etaMenit: number;
+  lastProcessedAt: string | null;
+  // v2.5-B: rate-limit status
+  rateLimited: boolean;
+  rateLimitResetAt: string | null;
+  rateLimitRemainingSec: number;
+  rateLimitReason: string | null;
+}
+
+/** v2.5-B: Status rate-limit global (429) */
+export interface SimpegRateLimitStatus {
+  paused: boolean;
+  resetAt: number | null;
+  resetAtIso: string | null;
+  remainingSec: number;
+  reason: string | null;
+}
+
+/** v2.5: Baris hasil sinkron per NIP */
+export interface SimpegResultRow {
+  nip: string;
+  status: 'done' | 'skipped' | 'failed' | 'pending' | 'processing';
+  nama: string | null;
+  last_error: string | null;
+  last_synced_at: string | null;
+  opd_id: string | null;
+  unit_id: string | null;
+  opd_nama?: string | null;
+  unit_nama?: string | null;
+}
+
+/** v2.5: Scope enrich Simegilan */
+export type SimpegEnrichScope = 'nip' | 'opd' | 'all' | 'unit-unresolved' | 'jab-unit-missing';
+
+export interface PlanningRekap {
+  abk: number;
+  bezettingTotal: number;
+  pensiun: number;
+  kebutuhan: number;
+}
+
+export interface PlanningYear {
+  id: string;
+  tahun: number;
+  status: string;
+  rekap: PlanningRekap;
+}
+
+export interface SiasnCoverage {
+  matched: number;
+  unmapped: number;
+  siasnTotal: number;
+}
+
+export interface PlanningDetailResponse {
+  tahun: number;
+  tahunKolom: number[];
+  opd: { id: string | null; label: string };
+  status: string;
+  rows: PlanningRow[];
+  page?: number;
+  limit?: number;
+  totalRows?: number;
+  totalPages?: number;
+  locked: boolean;
+  bezettingSource: 'asn' | 'fallback';
+  asnCount: number;
+  asnTotal?: number;
+  asnLinked?: number;
+  asnUnlinked?: number;
+  siasnCoverage?: SiasnCoverage;
+  lastSiasnImportAt?: string | null;
+  rumus: { pensiun: string; kebutuhan: string };
+}
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  nama: string;
+  role: Role;
+  aktif: boolean;
+  opd: { id: string; nama: string }[];
+}
+
+export interface SimpegStatus {
+  pending: number;
+  processing: number;
+  done: number;
+  failed: number;
+}
