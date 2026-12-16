@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/postcss';
 import autoprefixer from 'autoprefixer';
 
 export default defineConfig({
+  base: '/peka/',
   plugins: [react()],
   server: {
     port: 5173,
@@ -17,10 +18,11 @@ export default defineConfig({
     },
     // API proxy
     proxy: {
-      '/api': {
+      '/peka/api': {
         target: 'http://127.0.0.1:3000',
         changeOrigin: true,
-        ws: false
+        ws: false,
+        rewrite: (path) => path.replace(/^\/peka\/api/, '/api')
       }
     }
   },
