@@ -12,10 +12,16 @@ import { User } from '../../entities/user.entity';
     JwtModule.registerAsync({
       global: true,
       inject: [ConfigService],
-      useFactory: (c: ConfigService) => ({
-        secret: c.get('JWT_SECRET') || 'sipeka-dev-secret',
-        signOptions: { expiresIn: '15m' }
-      })
+      useFactory: (c: ConfigService) => {
+        const secret = c.get<string>('JWT_SECRET');
+        if (!secret || secret.length < 32) {
+          throw new Error('JWT_SECRET wajib diisi minimal 32 karakter (fail-fast)');
+        }
+        return {
+          secret,
+          signOptions: { expiresIn: '15m' }
+        };
+      }
     })
   ],
   controllers: [AuthController],

@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { useAuthStore } from '../../store/auth';
-import { usePlanningYears, useCreateYear } from '../../hooks/planning';
+import { usePlanningYears, useCreateYear, useUpdateJadwal } from '../../hooks/planning';
+import type { PlanningYear } from '../../lib/types';
 import { Card } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
 import { Modal } from '../../components/ui/modal';
 import { Input } from '../../components/ui/input';
-import { Plus, Calendar, Users, FileText, Lock, Map, BarChart3, Folder, ArrowRight, ClipboardList } from 'lucide-react';
+import { Plus, Calendar, Users, FileText, Lock, Map, BarChart3, Folder, ArrowRight, ClipboardList, CalendarClock, Send } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { notify } from '../../components/ui/toast';
 
@@ -34,6 +35,8 @@ export default function DashboardPage() {
   const createYear = useCreateYear();
   const [showNewYear, setShowNewYear] = useState(false);
   const [newTahun, setNewTahun] = useState(new Date().getFullYear() + 1);
+  // v3.6: tahun yang sedang diatur jadwal edit/kirimnya (admin)
+  const [jadwalYear, setJadwalYear] = useState<PlanningYear | null>(null);
 
   const yearList = years ?? [];
   const latest = yearList[0];
@@ -98,7 +101,7 @@ export default function DashboardPage() {
       {!isLoading && (yearList.length > 0 || isAdmin) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {yearList.map((y) => (
-            <YearCard key={y.id} y={y} />
+            <YearCard key={y.id} y={y} onAturJadwal={isAdmin ? setJadwalYear : undefined} />
           ))}
           {isAdmin && <CreateYearCard onClick={() => setShowNewYear(true)} />}
         </div>
@@ -139,19 +142,126 @@ export default function DashboardPage() {
           </div>
         </div>
       </Modal>
+
+      {/* v3.6: Atur jadwal edit/kirim per tahun (admin) */}
+      {jadwalYear && (
+        <JadwalModal y={jadwalYear} onClose={() => setJadwalYear(null)} />
+      )}
     </div>
   );
 }
 
+function JadwalModal({ y, onClose }: { y: PlanningYear; onClose: () => void }) {
+  const updateJadwal = useUpdateJadwal();
+  const [editMulai, setEditMulai] = useState(toDateInputValue(y.editMulai));
+  const [editSelesai, setEditSelesai] = useState(toDateInputValue(y.editSelesai));
+  const [kirimMulai, setKirimMulai] = useState(toDateInputValue(y.kirimMulai));
+  const [kirimSelesai, setKirimSelesai] = useState(toDateInputValue(y.kirimSelesai));
+
+  const handleSave = async () => {
+    if (editMulai && editSelesai && editSelesai < editMulai) {
+      notify.error('Tanggal selesai edit harus >= tanggal mulai edit');
+      return;
+    }
+    if (kirimMulai && kirimSelesai && kirimSelesai < kirimMulai) {
+      notify.error('Tanggal selesai kirim harus >= tanggal mulai kirim');
+      return;
+    }
+    try {
+      await updateJadwal.mutateAsync({
+        tahun: y.tahun,
+        jadwal: {
+          editMulai: editMulai || null,
+          editSelesai: editSelesai || null,
+          kirimMulai: kirimMulai || null,
+          kirimSelesai: kirimSelesai || null,
+        },
+      });
+      notify.success(`Jadwal tahun ${y.tahun} disimpan`);
+      onClose();
+    } catch (err: any) {
+      const msg = err?.response?.data?.message;
+      notify.error(Array.isArray(msg) ? msg[0] : msg || 'Gagal menyimpan jadwal');
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={`Atur Jadwal Tahun ${y.tahun}`}
+      description="Tanggal mulai/selesai edit dan kirim perencanaan. Kosongkan tanggal untuk tanpa batas. Tanggal selesai berlaku sampai akhir hari."
+    >
+      <div className="space-y-5">
+        <fieldset className="space-y-3">
+          <legend className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+            <CalendarClock className="h-3.5 w-3.5" /> Masa Edit
+          </legend>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Mulai Edit</label>
+              <Input type="date" value={editMulai} onChange={(e) => setEditMulai(e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Selesai Edit</label>
+              <Input type="date" value={editSelesai} onChange={(e) => setEditSelesai(e.target.value)} />
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-400">Masa edit hanya sebagai informasi; tidak membatasi penyimpanan perubahan.</p>
+        </fieldset>
+
+        <fieldset className="space-y-3">
+          <legend className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-emerald-600">
+            <Send className="h-3.5 w-3.5" /> Masa Kirim Usulan
+          </legend>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Mulai Kirim</label>
+              <Input type="date" value={kirimMulai} onChange={(e) => setKirimMulai(e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Selesai Kirim</label>
+              <Input type="date" value={kirimSelesai} onChange={(e) => setKirimSelesai(e.target.value)} />
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-400">Di luar masa ini tombol Kirim Usulan nonaktif dan pengiriman ditolak server.</p>
+        </fieldset>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={updateJadwal.isPending}>
+            Batal
+          </Button>
+          <Button size="sm" disabled={updateJadwal.isPending} onClick={handleSave}>
+            {updateJadwal.isPending ? 'Menyimpan…' : 'Simpan Jadwal'}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** ISO timestamp → nilai input `date` (YYYY-MM-DD) dari komponen tanggal lokal. */
+function toDateInputValue(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function fmtTanggalSingkat(iso?: string | null): string {
+  if (!iso) return '…';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '…';
+  return d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
 function YearCard({
   y,
+  onAturJadwal,
 }: {
-  y: {
-    id: string;
-    tahun: number;
-    status: string;
-    rekap: { abk: number; bezettingTotal: number; pensiun: number; kebutuhan: number };
-  }
+  y: PlanningYear;
+  onAturJadwal?: (y: PlanningYear) => void;
 }) {
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const statusColor: Record<string, string> = {
@@ -200,6 +310,23 @@ function YearCard({
         <RekapRow icon={<Calendar className="h-3.5 w-3.5" />} label="Kebutuhan" value={y.rekap.kebutuhan} />
       </div>
 
+      {(y.kirimMulai || y.kirimSelesai || y.editMulai || y.editSelesai) && (
+        <div className="mt-3 space-y-1 text-[11px] text-slate-500">
+          {(y.editMulai || y.editSelesai) && (
+            <p>
+              <span className="font-medium text-slate-600">Edit:</span>{' '}
+              {fmtTanggalSingkat(y.editMulai)} – {fmtTanggalSingkat(y.editSelesai)}
+            </p>
+          )}
+          {(y.kirimMulai || y.kirimSelesai) && (
+            <p>
+              <span className="font-medium text-emerald-700">Kirim:</span>{' '}
+              {fmtTanggalSingkat(y.kirimMulai)} – {fmtTanggalSingkat(y.kirimSelesai)}
+            </p>
+          )}
+        </div>
+      )}
+
       <div className="mt-4 pt-3 border-t border-slate-100 flex items-center gap-1">
         {isAdmin && (
           <a
@@ -227,6 +354,20 @@ function YearCard({
         >
           <Folder className="h-4 w-4" />
         </a>
+        {isAdmin && onAturJadwal && (
+          <button
+            type="button"
+            title="Atur jadwal edit/kirim"
+            onClick={(e) => {
+              e.stopPropagation();
+              onAturJadwal(y);
+            }}
+            className="flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium text-slate-400 hover:bg-[#30AFFF]/10 hover:text-[#30AFFF] transition-colors"
+          >
+            <CalendarClock className="h-4 w-4" />
+            Atur Jadwal
+          </button>
+        )}
         <span className="ml-auto flex items-center gap-1 text-[10px] text-slate-400">
           Detail <ArrowRight className="h-3 w-3" />
         </span>

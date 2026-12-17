@@ -46,23 +46,31 @@ export class SimegMapCache implements OnModuleInit, OnModuleDestroy {
     this.reload();
   }
 
-  /** Muat ulang seluruh mapping. Dipanggil di init + setelah mutasi. */
-  reload(): void {
+  /** Muat ulang seluruh mapping. Dipanggil di init + setelah mutasi.
+   *  Single-flight: jika load sudah berjalan, kembalikan promise yang sama. */
+  reload(): Promise<void> {
+    if (this._loadPromise) return this._loadPromise;
     const maps: Kinds = {
       jabatan: new Map(),
       unor: new Map(),
       unorinduk: new Map(),
       'parent-unit': new Map(),
     };
-    void this.doLoad(maps);
-    this.byKind = maps;
+    this._loadPromise = this.doLoad(maps).then(() => {
+      this.byKind = maps;
+      this.loadedAt = Date.now();
+      this._loadPromise = null;
+    });
+    return this._loadPromise;
   }
+
+  private _loadPromise: Promise<void> | null = null;
 
   private async doLoad(maps: Kinds) {
     try {
       const rows: any[] = await this.ds.query(`SELECT kind, simeg_id, sipeka_id FROM simeg_map`);
       for (const r of rows) {
-        if (r.kind in maps) maps[r.kind].set(r.simeg_id, r.sipeka_id);
+        if (r.kind in maps) maps[r.kind].set(String(r.simeg_id).toLowerCase(), r.sipeka_id);
       }
       const jabs: any[] = await this.ds.query(`SELECT id, upper(nama) n FROM jabatan`);
       this.jabNama = new Map(jabs.map((r: any) => [r.n, r.id]));
@@ -81,18 +89,18 @@ export class SimegMapCache implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** O(1) lookup per kind. */
+  /** O(1) lookup per kind. ID disimpan lowercase; input dinormalisasi. */
   jabatanBySimegId(id: string): string | undefined {
     this.ensureLoaded();
-    return this.byKind?.jabatan.get(id);
+    return this.byKind?.jabatan.get(String(id || '').toLowerCase());
   }
   unitBySimegId(id: string): string | undefined {
     this.ensureLoaded();
-    return this.byKind?.unor.get(id);
+    return this.byKind?.unor.get(String(id || '').toLowerCase());
   }
   opdBySimegId(id: string): string | undefined {
     this.ensureLoaded();
-    return this.byKind?.unorinduk.get(id);
+    return this.byKind?.unorinduk.get(String(id || '').toLowerCase());
   }
   /** Fallback by-name (untuk auto-seed & resolve tanpa ID). */
   jabIdByName(normUpper: string): string | undefined {

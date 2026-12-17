@@ -9,8 +9,21 @@
  * yang dilihat user di menu Perencanaan.
  */
 
-/** Klausa ORDER BY antar-grup (grup yang diatur admin lebih dulu, lalu urutan asli Excel). */
-export const PLANNING_GROUP_ORDER_SQL = `CASE WHEN go.urutan IS NOT NULL THEN 0 ELSE 1 END ASC,
+/**
+ * Klausa ORDER BY antar-grup.
+ * Grup SD dikelompokkan per kecamatan (akhiran "KEC. <nama>" pada nama unit kanonik):
+ * blok SD setelah blok non-SD, lalu kecamatan A-Z, lalu nama sekolah A-Z.
+ * Ketiga kunci SD ini khusus grup SD dan mendahului override urutan manual,
+ * sehingga SD satu kecamatan selalu berurutan berdempetan, tidak pencar.
+ * Grup non-SD tetap memakai urutan lama (override manual -> urutan Excel).
+ * Hanya urutan baca yang berubah; nama & data grup tidak diubah sama sekali.
+ */
+export const PLANNING_GROUP_ORDER_SQL = `CASE WHEN COALESCE(gu.nama, js.grup_unor_nama, '') ~* '^[[:space:]]*SD[[:space:]]' THEN 1 ELSE 0 END ASC,
+                                 CASE WHEN COALESCE(gu.nama, js.grup_unor_nama, '') ~* '^[[:space:]]*SD[[:space:]]' AND COALESCE(gu.nama, js.grup_unor_nama, '') ILIKE '%KEC.%'
+                                      THEN upper(btrim(substr(COALESCE(gu.nama, js.grup_unor_nama, ''), strpos(upper(COALESCE(gu.nama, js.grup_unor_nama, '')), 'KEC.') + 4)))
+                                      ELSE '' END ASC,
+                                 CASE WHEN COALESCE(gu.nama, js.grup_unor_nama, '') ~* '^[[:space:]]*SD[[:space:]]' THEN COALESCE(gu.nama, js.grup_unor_nama, '') ELSE '' END ASC,
+                                 CASE WHEN go.urutan IS NOT NULL THEN 0 ELSE 1 END ASC,
                                  go.urutan ASC NULLS LAST,
                                  CASE WHEN gu.nama = o.nama THEN 0 ELSE 1 END ASC,
                                  COALESCE(gu.level, 0) ASC,

@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException, ConflictException, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { JabatanSatuan } from '../../entities/jabatan-satuan.entity';
@@ -12,18 +12,85 @@ import {
   aggregateReportRows,
   groupReportRows,
 } from './report-rows.util';
+import { ProgressTrackerService } from '../../common/progress-tracker.service';
+import { isValidScopeKecamatan, normalizeScopeKecamatan } from '../../common/kecamatan';
+import { isUnitRole, isAdmin } from '../../common/scope';
 
 type BezVal = { cpns: number; pns: number; pppk: number; total: number };
 
 @Injectable()
 export class PlanningService {
+  // Cache in-memory listYears per (opd+scope), divalidasi watermark data.
+  // Query watermark jauh lebih murah daripada hitung ulang agregat pensiun/kebutuhan.
+  private yearsCache = new Map<string, { ver: string | null; data: any }>();
+
   constructor(
     @InjectRepository(JabatanSatuan) private jsRepo: Repository<JabatanSatuan>,
     @InjectRepository(Opd) private opdRepo: Repository<Opd>,
     @InjectRepository(Unit) private unitRepo: Repository<Unit>,
     @InjectRepository(Jabatan) private jabRepo: Repository<Jabatan>,
-    @InjectRepository(Asn) private asnRepo: Repository<Asn>
+    @InjectRepository(Asn) private asnRepo: Repository<Asn>,
+    @Inject(ProgressTrackerService) private progressTracker: ProgressTrackerService
   ) {}
+
+  // ------------------------------------------------------------------
+  // Scope Resolution Helpers (v3.5)
+  // ------------------------------------------------------------------
+
+  /** Resolve unit IDs yang termasuk dalam scope user */
+  async resolveScopeUnitIds(user: any, opdId: string): Promise<string[]> {
+    if (!user) return [];
+
+    // Admin & operator OPD: tidak dibatasi (return [] berarti semua)
+    if (['admin', 'operator'].includes(user.role)) return [];
+
+    // UPT Kesehatan: scope_unit_id (satu unit)
+    if (user.role === 'upt_kesehatan' && user.scopeUnitId) {
+      // Validasi unit milik OPD yang sama
+      const unit = await this.unitRepo.findOne({ where: { id: user.scopeUnitId, opd_id: opdId } });
+      return unit ? [user.scopeUnitId] : [];
+    }
+
+    // Operator Pendidikan
+    if (user.role === 'operator_pendidikan') {
+      // SMP: scope_unit_id (satu unit SMP)
+      if (user.scopeUnitId) {
+        const unit = await this.unitRepo.findOne({ where: { id: user.scopeUnitId, opd_id: opdId } });
+        return unit ? [user.scopeUnitId] : [];
+      }
+      // SD: scope_kecamatan (bisa banyak unit SD)
+      if (user.scopeKecamatan) {
+        const kec = user.scopeKecamatan;
+        if (kec === 'LAINNYA') {
+          // Unit SD yang tidak punya kecamatan match
+          const rows = await this.unitRepo.manager.query(`
+            SELECT unit_id FROM v_unit_kecamatan 
+            WHERE opd_id = $1 AND kecamatan = 'LAINNYA'
+          `, [opdId]);
+          return rows.map(r => r.unit_id);
+        }
+        const rows = await this.unitRepo.manager.query(`
+          SELECT unit_id FROM v_unit_kecamatan 
+          WHERE opd_id = $1 AND kecamatan = $2
+        `, [opdId, kec]);
+        return rows.map(r => r.unit_id);
+      }
+    }
+
+    return [];
+  }
+
+  /** Cek apakah jabatan_satuan_id berada dalam scope user */
+  async isInScope(jabatanSatuanId: string, scopeUnitIds: string[]): Promise<boolean> {
+    if (!scopeUnitIds || scopeUnitIds.length === 0) return true; // no scope limit = all access
+    const row = await this.jsRepo.manager.query(`
+      SELECT unit_id, grup_unit_id FROM jabatan_satuan WHERE id=$1
+    `, [jabatanSatuanId]);
+    if (!row.length) return false;
+    const unitId = row[0].unit_id;
+    const grupUnitId = row[0].grup_unit_id;
+    return scopeUnitIds.includes(unitId) || (grupUnitId && scopeUnitIds.includes(grupUnitId));
+  }
 
   // ------------------------------------------------------------------
   // Aturan BUP terpusat (diimpor dari common/bup.ts)
@@ -39,6 +106,10 @@ export class PlanningService {
       .addSelect('CASE WHEN o.unor_induk = o.nama THEN 0 ELSE 1 END', 'is_root')
       .addOrderBy('is_root', 'ASC')
       .addOrderBy('o.nama', 'ASC');
+    // Daftar eksplisit kosong = tanpa akses (bukan "semua") — role scoped tanpa OPD harus [].
+    if (allowedOpdIds !== undefined && allowedOpdIds.length === 0) {
+      return [];
+    }
     if (allowedOpdIds && allowedOpdIds.length > 0) {
       qb.andWhere('o.id IN (:...ids)', { ids: allowedOpdIds });
     }
@@ -194,31 +265,115 @@ export class PlanningService {
     return this.getYearByTahun(tahun);
   }
 
-  async listYears(opdId?: string) {
+  async listYears(opdId?: string, user?: any) {
+    // Cache per (opd + role + scope user): hasil hitung ulang mahal (bezetting+pensiun
+    // semua jabatan). Validasi via watermark — berubah bila ada tabel sumber berubah.
+    const cacheKey = `${opdId || 'all'}|${user?.role || '-'}|${user?.scopeUnitId || ''}|${user?.scopeKecamatan || ''}`;
+    const verBefore = await this.watermark();
+    const hit = this.yearsCache.get(cacheKey);
+    if (hit && hit.ver === verBefore) {
+      return JSON.parse(JSON.stringify(hit.data));
+    }
     const years: any[] = await this.jsRepo.manager.query(`SELECT * FROM planning_year ORDER BY tahun DESC`);
     const hasOpd = !!opdId;
     const params = hasOpd ? [opdId] : [];
     const filterOpd = hasOpd ? 'WHERE opd_id=$1' : '';
 
-    const abkR: any[] = await this.jsRepo.manager.query(
-      `SELECT COALESCE(SUM(abk),0) s FROM jabatan_satuan ${filterOpd}`, params
-    );
-    const abkTotal = parseInt(abkR[0].s) || 0;
+    // Scope filtering untuk role unit
+    let scopeUnitIds: string[] = [];
+    let isScoped = false;
+    if (user && ['upt_kesehatan', 'operator_pendidikan'].includes(user.role) && opdId) {
+      scopeUnitIds = await this.resolveScopeUnitIds(user, opdId);
+      isScoped = scopeUnitIds.length > 0;
+    }
 
-    const bez = await this.bezettingMap(opdId);
+    let abkTotal = 0;
     let bezTotalAll = 0;
-    for (const b of bez.map.values()) bezTotalAll += b.total;
+    let pensiunMap: Map<string, Record<number, number>> = new Map();
+    let jss: any[] = [];
+    let bezMapForScope: Map<string, BezVal> = new Map();
 
-    // Rentang tahun dinamis: dari tahun terkecil s.d. tahun terbesar + 4
-    const minT = years.length ? Math.min(...years.map((y) => y.tahun)) : new Date().getFullYear();
-    const maxT = years.length ? Math.max(...years.map((y) => y.tahun)) : minT;
-    const pensiunWindow: number[] = [];
-    for (let t = minT; t <= maxT + 4; t++) pensiunWindow.push(t);
-    const pensiunMap = await this.pensiunByYear(opdId || '', pensiunWindow, bez.map);
+    if (isScoped) {
+      // Query hanya untuk unit yang di-scope
+      const placeholders = scopeUnitIds.map((_, i) => `$${i + 2}`).join(',');
+      const scopeParams = hasOpd ? [opdId, ...scopeUnitIds] : [...scopeUnitIds];
 
-    const jss: any[] = await this.jsRepo.manager.query(
-      `SELECT id, abk FROM jabatan_satuan ${filterOpd}`, params
-    );
+      const abkR = await this.jsRepo.manager.query(
+        `SELECT COALESCE(SUM(abk),0) s FROM jabatan_satuan WHERE opd_id=$1 AND (unit_id IN (${placeholders}) OR grup_unit_id IN (${placeholders}))`,
+        scopeParams
+      );
+      abkTotal = parseInt(abkR[0].s) || 0;
+
+      const bez = await this.bezettingMap(opdId);
+      // Filter bezetting hanya untuk unit yang di-scope
+      const bezRows = await this.jsRepo.manager.query(
+        `SELECT v.jabatan_satuan_id AS id, v.bezetting_cpns AS cpns, v.bezetting_pns AS pns, v.bezetting_pppk AS pppk,
+                CASE WHEN j.jenis = 'Struktural' THEN LEAST(v.bezetting_total, 1) ELSE v.bezetting_total END AS total
+         FROM js_bezetting v
+         JOIN jabatan j ON j.id = v.jabatan_id
+         WHERE v.opd_id = $1 AND v.jabatan_satuan_id IN (
+           SELECT id FROM jabatan_satuan WHERE opd_id=$1 AND (unit_id IN (${placeholders}) OR grup_unit_id IN (${placeholders}))
+         )`,
+        scopeParams
+      );
+      bezTotalAll = 0;
+      for (const r of bezRows) {
+        const total = parseInt(r.total) || 0;
+        bezTotalAll += total;
+        // Build bez map for scope (untuk hitung kebutuhan per jabatan)
+        bezMapForScope.set(r.id, {
+          cpns: parseInt(r.cpns) || 0,
+          pns: parseInt(r.pns) || 0,
+          pppk: parseInt(r.pppk) || 0,
+          total: total
+        });
+      }
+
+      const minT = years.length ? Math.min(...years.map((y) => y.tahun)) : new Date().getFullYear();
+      const maxT = years.length ? Math.max(...years.map((y) => y.tahun)) : minT;
+      const pensiunWindow: number[] = [];
+      for (let t = minT; t <= maxT + 4; t++) pensiunWindow.push(t);
+      
+      // Filter pensiun by scope
+      const pensiunRows = await this.jsRepo.manager.query(`
+        SELECT a.jabatan_satuan_id AS jsid, a.tgl_lahir, a.tmt_pensiun,
+               j.jenis AS jenis_jabatan, j.kelas, j.nama AS jabatan_nama
+          FROM asn a
+          JOIN jabatan_satuan js ON js.id = a.jabatan_satuan_id
+          JOIN jabatan j ON j.id = js.jabatan_id
+         WHERE a.jabatan_satuan_id IS NOT NULL
+           AND js.opd_id = $1
+           AND (js.unit_id IN (${placeholders}) OR js.grup_unit_id IN (${placeholders}))
+      `, scopeParams);
+      
+      // Build bez map for scope (sudah dibuat di atas)
+      pensiunMap = await this.pensiunByYearScoped(opdId, pensiunWindow, bezMapForScope, scopeUnitIds);
+
+      jss = await this.jsRepo.manager.query(
+        `SELECT id, abk FROM jabatan_satuan WHERE opd_id=$1 AND (unit_id IN (${placeholders}) OR grup_unit_id IN (${placeholders}))`,
+        scopeParams
+      );
+    } else {
+      // Original logic untuk admin/operator OPD
+      const abkR: any[] = await this.jsRepo.manager.query(
+        `SELECT COALESCE(SUM(abk),0) s FROM jabatan_satuan ${filterOpd}`, params
+      );
+      abkTotal = parseInt(abkR[0].s) || 0;
+
+      const bez = await this.bezettingMap(opdId);
+      for (const b of bez.map.values()) bezTotalAll += b.total;
+
+      const minT = years.length ? Math.min(...years.map((y) => y.tahun)) : new Date().getFullYear();
+      const maxT = years.length ? Math.max(...years.map((y) => y.tahun)) : minT;
+      const pensiunWindow: number[] = [];
+      for (let t = minT; t <= maxT + 4; t++) pensiunWindow.push(t);
+      pensiunMap = await this.pensiunByYear(opdId || '', pensiunWindow, bez.map);
+
+      jss = await this.jsRepo.manager.query(
+        `SELECT id, abk FROM jabatan_satuan ${filterOpd}`, params
+      );
+      bezMapForScope = bez.map;
+    }
 
     const result: any[] = [];
     for (const y of years) {
@@ -228,10 +383,10 @@ export class PlanningService {
 
       for (const js of jss) {
         const pj = pensiunMap.get(js.id) || {};
-        const bz = this.bezettingTotal(bez.map, js.id);
+        const bezTotal = this.bezettingTotal(bezMapForScope, js.id);
         pensiunTotal += pj[t] || 0;
         const tahunJendela = [t, t + 1, t + 2, t + 3, t + 4];
-        const keb = this.hitungKebutuhan(parseInt(js.abk) || 0, bz, pj, tahunJendela);
+        const keb = this.hitungKebutuhan(parseInt(js.abk) || 0, bezTotal, pj, tahunJendela);
         kebutuhanTotal += keb[t] || 0;
       }
 
@@ -239,6 +394,10 @@ export class PlanningService {
         id: y.id,
         tahun: t,
         status: y.status,
+        editMulai: this.jadwalIso(y.edit_mulai),
+        editSelesai: this.jadwalIso(y.edit_selesai),
+        kirimMulai: this.jadwalIso(y.kirim_mulai),
+        kirimSelesai: this.jadwalIso(y.kirim_selesai),
         rekap: {
           abk: abkTotal,
           bezettingTotal: bezTotalAll,
@@ -247,12 +406,93 @@ export class PlanningService {
         },
       });
     }
+    // Simpan ke cache hanya bila data tidak berubah selama hitung (ver sebelum = sesudah).
+    const verAfter = await this.watermark();
+    if (verAfter === verBefore) {
+      if (this.yearsCache.size > 100) this.yearsCache.clear();
+      this.yearsCache.set(cacheKey, { ver: verBefore, data: JSON.parse(JSON.stringify(result)) });
+    }
     return result;
+  }
+
+  /** Helper untuk pensiunByYear dengan scope filter */
+  private async pensiunByYearScoped(
+    opdId: string,
+    tahunKolom: number[],
+    bez: Map<string, BezVal>,
+    scopeUnitIds: string[]
+  ): Promise<Map<string, Record<number, number>>> {
+    const hasOpd = !!opdId;
+    const placeholders = scopeUnitIds.map((_, i) => `$${i + 2}`).join(',');
+    const sql = `
+      SELECT a.jabatan_satuan_id AS jsid, a.tgl_lahir, a.tmt_pensiun,
+             j.jenis AS jenis_jabatan, j.kelas, j.nama AS jabatan_nama
+        FROM asn a
+        JOIN jabatan_satuan js ON js.id = a.jabatan_satuan_id
+        JOIN jabatan j ON j.id = js.jabatan_id
+       WHERE a.jabatan_satuan_id IS NOT NULL
+         ${hasOpd ? 'AND js.opd_id = $1' : ''}
+         AND (js.unit_id IN (${placeholders}) OR js.grup_unit_id IN (${placeholders}))
+    `;
+    const params = hasOpd ? [opdId, ...scopeUnitIds] : [...scopeUnitIds];
+    const rows: any[] = await this.asnRepo.manager.query(sql, params);
+
+    const perJs: Map<string, Record<number, number>> = new Map();
+    for (const r of rows) {
+      let th: number | null = null;
+      const bup = bupUmur(r.jenis_jabatan, r.kelas, r.jabatan_nama);
+      th = tahunPensiun(r.tgl_lahir, bup);
+      if (th === null && r.tmt_pensiun) {
+        th = typeof r.tmt_pensiun === 'string'
+          ? parseInt(r.tmt_pensiun.substring(0, 4), 10)
+          : new Date(r.tmt_pensiun).getFullYear();
+        if (Number.isNaN(th as number)) th = null;
+      }
+      if (th !== null && tahunKolom.includes(th)) {
+        let counts = perJs.get(r.jsid);
+        if (!counts) { counts = {}; perJs.set(r.jsid, counts); }
+        counts[th] = (counts[th] || 0) + 1;
+      }
+    }
+
+    const pensiunMap = new Map<string, Record<number, number>>();
+    for (const [jsid, counts] of perJs) {
+      const bezTotal = this.bezettingTotal(bez, jsid);
+      const capped: Record<number, number> = {};
+      for (const t of tahunKolom) capped[t] = Math.min(counts[t] || 0, bezTotal);
+      pensiunMap.set(jsid, capped);
+    }
+    return pensiunMap;
   }
 
   async getYearByTahun(tahun: number) {
     const rows: any[] = await this.jsRepo.manager.query(`SELECT * FROM planning_year WHERE tahun=$1`, [tahun]);
     return rows[0] || null;
+  }
+
+  // ------------------------------------------------------------------
+  // Large OPD Detection
+  // ------------------------------------------------------------------
+
+  private readonly LARGE_OPD_NAMES = ['DINAS PENDIDIKAN', 'DINAS KESEHATAN'];
+  private readonly LARGE_OPD_THRESHOLD = 200; // jabatan_satuan count
+
+  async isLargeOpd(opdId: string): Promise<boolean> {
+    // Check by name first (faster)
+    const opdNameResult = await this.jsRepo.manager.query(
+      `SELECT nama FROM opd WHERE id = $1`, [opdId]
+    );
+    const opdName = opdNameResult[0]?.nama?.toUpperCase() || '';
+    if (this.LARGE_OPD_NAMES.some(n => opdName.includes(n))) {
+      return true;
+    }
+
+    // Fallback: check jabatan count
+    const countResult = await this.jsRepo.manager.query(
+      `SELECT count(*)::int AS c FROM jabatan_satuan WHERE opd_id = $1`, [opdId]
+    );
+    const count = parseInt(countResult[0]?.c || '0') || 0;
+    return count > this.LARGE_OPD_THRESHOLD;
   }
 
   // ------------------------------------------------------------------
@@ -262,10 +502,11 @@ export class PlanningService {
   async getDetail(
     tahun: number,
     opdId: string,
-    userId?: string,
-    role?: string,
+    user?: any, // user object dengan role, scopeUnitId, scopeKecamatan
     page = 0,
-    limit = 0
+    limit = 0,
+    verifyScope?: { scopeType?: 'unit' | 'kecamatan'; scopeKey?: string },
+    jobId?: string // Optional jobId for progress tracking
   ) {
     const paginated = limit > 0 && page > 0;
     if (!opdId || opdId === 'all') {
@@ -277,31 +518,118 @@ export class PlanningService {
     const py = yearR[0];
     const tahunKolom = [tahun, tahun + 1, tahun + 2, tahun + 3, tahun + 4];
 
-    if (role === 'operator') {
+    const role = user?.role;
+    const userId = user?.id;
+
+    // Validasi akses OPD
+    if (['operator', 'upt_kesehatan', 'operator_pendidikan'].includes(role)) {
       const uo: any[] = await this.jsRepo.manager.query(
         `SELECT opd_id FROM user_opd WHERE user_id=$1 AND opd_id=$2`,
         [userId, opdId]
       );
-      if (!uo.length) throw new ForbiddenException('OPD tidak diizinkan untuk operator');
+      if (!uo.length) throw new ForbiddenException('OPD tidak diizinkan');
+    }
+
+    // Resolve scope unit IDs untuk role unit
+    const scopeUnitIds = await this.resolveScopeUnitIds(user, opdId);
+    const isScoped = scopeUnitIds.length > 0;
+    const isUnitOperator = ['upt_kesehatan', 'operator_pendidikan'].includes(role);
+
+    // Verification mode scope filtering (from UsulanPage -> Planning)
+    // KEAMANAN: mode verifikasi hanya untuk admin & operator OPD (unit induk).
+    // Role unit (upt_kesehatan/operator_pendidikan) TIDAK boleh memakai verifyScope
+    // untuk melihat scope lain — mereka selalu terbatas scopeUnitIds miliknya sendiri.
+    // Tanpa validasi ini, operator kecamatan BABAT bisa meminta scopeKey=SUGIO
+    // dan membaca seluruh data kecamatan lain hanya dengan mengganti query param.
+    let verifyScopeUnitIds: string[] = [];
+    let isVerifyScoped = false;
+    if (verifyScope?.scopeType && verifyScope?.scopeKey) {
+      if (!['admin', 'operator'].includes(role)) {
+        throw new ForbiddenException('Mode verifikasi hanya untuk admin/operator OPD');
+      }
+      if (verifyScope.scopeType === 'unit') {
+        const unit = await this.unitRepo.findOne({ where: { id: verifyScope.scopeKey, opd_id: opdId } });
+        if (!unit) throw new BadRequestException('Unit verifikasi tidak ditemukan pada OPD ini');
+        verifyScopeUnitIds = [verifyScope.scopeKey];
+      } else if (verifyScope.scopeType === 'kecamatan') {
+        const kec = normalizeScopeKecamatan(verifyScope.scopeKey);
+        if (!kec || !isValidScopeKecamatan(kec)) {
+          throw new BadRequestException('Kecamatan verifikasi tidak valid');
+        }
+        const kecUnits = await this.jsRepo.manager.query(
+          `SELECT unit_id AS id FROM v_unit_kecamatan WHERE opd_id=$1 AND kecamatan=$2`,
+          [opdId, kec]
+        );
+        verifyScopeUnitIds = kecUnits.map((u: any) => u.id);
+      } else {
+        throw new BadRequestException('scopeType tidak valid');
+      }
+      isVerifyScoped = verifyScopeUnitIds.length > 0;
     }
 
     // v2.6: snapshot freshness check — if fresh, return cached rows immediately.
     // v3.1: permintaan halaman tidak memakai snapshot penuh.
+    // v3.5: role unit TIDAK pakai snapshot OPD-wide (bocor antar unit), ambil fresh selalu.
+    // v3.6: verification mode also bypasses snapshot
     let totalRows = 0;
-    if (!paginated) {
+    if (!paginated && !isUnitOperator && !isVerifyScoped) {
       const snap = await this.loadSnapshot(py.id, opdId);
       if (snap) return snap;
-    } else {
-      const cnt: any[] = await this.jsRepo.manager.query(
-        `SELECT count(*)::int AS c FROM jabatan_satuan WHERE opd_id=$1`, [opdId]);
-      totalRows = parseInt(cnt[0]?.c || '0') || 0;
+    } else if (paginated) {
+      // Total harus mengikuti scope efektif (unit role / mode verifikasi),
+      // bukan selalu total se-OPD.
+      const effIds = isVerifyScoped ? verifyScopeUnitIds : scopeUnitIds;
+      if (effIds.length > 0) {
+        const cnt: any[] = await this.jsRepo.manager.query(
+          `SELECT count(*)::int AS c FROM jabatan_satuan
+           WHERE opd_id=$1 AND (unit_id = ANY($2::uuid[]) OR grup_unit_id = ANY($2::uuid[]))`,
+          [opdId, effIds]);
+        totalRows = parseInt(cnt[0]?.c || '0') || 0;
+      } else {
+        const cnt: any[] = await this.jsRepo.manager.query(
+          `SELECT count(*)::int AS c FROM jabatan_satuan WHERE opd_id=$1`, [opdId]);
+        totalRows = parseInt(cnt[0]?.c || '0') || 0;
+      }
     }
 
+    // Progress tracking for large OPDs
+    const isLarge = await this.isLargeOpd(opdId);
+    const progressJobId = jobId || `planning:${opdId}:${tahun}:${Date.now()}`;
+    const TOTAL_STAGES = 5;
+    
+    if (jobId || isLarge) {
+      this.progressTracker.start(progressJobId, TOTAL_STAGES, 'Inisialisasi');
+    }
+
+    // Stage 1: Bezetting
+    if (jobId || isLarge) {
+      this.progressTracker.update(progressJobId, 1, 'Menghitung bezetting');
+    }
     const bez = await this.bezettingMap(opdId);
 
     // v3.4: urutan antar-grup memakai planning_group_order (diatur admin lewat drag / naik-turun).
     //       Grup yang belum punya override memakai urutan asli Excel (urut_grup) dan tampil
     //       setelah grup yang sudah diatur. Baris dalam grup tetap urut menurut No.
+    
+    // Build scope filter untuk SQL
+    let scopeWhere = '';
+    let scopeParams: any[] = [opdId];
+    let effectiveScopeUnitIds = scopeUnitIds;
+    let effectiveIsScoped = isScoped;
+    
+    if (isVerifyScoped) {
+      // Verification mode takes precedence
+      const placeholders = verifyScopeUnitIds.map((_, i) => `$${i + 2}`).join(',');
+      scopeWhere = `AND (js.unit_id IN (${placeholders}) OR js.grup_unit_id IN (${placeholders}))`;
+      scopeParams.push(...verifyScopeUnitIds);
+      effectiveScopeUnitIds = verifyScopeUnitIds;
+      effectiveIsScoped = true;
+    } else if (isScoped) {
+      const placeholders = scopeUnitIds.map((_, i) => `$${i + 2}`).join(',');
+      scopeWhere = `AND (js.unit_id IN (${placeholders}) OR js.grup_unit_id IN (${placeholders}))`;
+      scopeParams.push(...scopeUnitIds);
+    }
+
     const baseSql = `SELECT js.id AS jsid, COALESCE(js.grup_unor_nama, gu.nama, '(Tanpa Unor)') AS unit, j.nama AS jabatan, j.kelas, j.jenis, js.abk,
                              js.no AS urutan,
                              js.opd_id, o.nama AS opd_name,
@@ -322,12 +650,21 @@ export class PlanningService {
                         ON go.opd_id = js.opd_id
                        AND go.group_key = COALESCE(js.grup_unit_id, js.unit_id)::text
                       WHERE js.opd_id = $1
+                      ${scopeWhere}
                       ORDER BY ${PLANNING_GROUP_ORDER_SQL}
-                      ${paginated ? 'LIMIT $2 OFFSET $3' : ''}`;
-    const rows: any[] = paginated
-      ? await this.jsRepo.manager.query(baseSql, [opdId, limit, (page - 1) * limit])
-      : await this.jsRepo.manager.query(baseSql, [opdId]);
+                      ${paginated ? `LIMIT $${scopeParams.length + 1} OFFSET $${scopeParams.length + 2}` : ''}`;
+    const queryParams = paginated ? [...scopeParams, limit, (page - 1) * limit] : scopeParams;
 
+    // Stage 3: Query jabatan_satuan rows
+    if (jobId || isLarge) {
+      this.progressTracker.update(progressJobId, 3, 'Memuat data jabatan');
+    }
+    const rows: any[] = await this.jsRepo.manager.query(baseSql, queryParams);
+
+    // Stage 4: Query cells
+    if (jobId || isLarge) {
+      this.progressTracker.update(progressJobId, 4, 'Memproses sel perencanaan');
+    }
     const cells: any[] = await this.jsRepo.manager.query(
       `SELECT jabatan_satuan_id, tahun_target, pensiun, kebutuhan, prioritas, source,
                pensiun_source, kebutuhan_source
@@ -359,15 +696,23 @@ export class PlanningService {
       prioMap.set(p.jabatan_satuan_id, p.prioritas === null ? null : parseInt(p.prioritas));
     }
 
-    const pensiunMap = await this.pensiunByYear(opdId, tahunKolom, bez.map);
+    // Stage 2: Pensiun calculation
+    if (jobId || isLarge) {
+      this.progressTracker.update(progressJobId, 2, 'Menghitung pensiun');
+    }
+    // Use scoped pensiun calculation when in verification mode or unit operator scope
+    const pensiunMap = effectiveIsScoped
+      ? await this.pensiunByYearScoped(opdId, tahunKolom, bez.map, effectiveScopeUnitIds)
+      : await this.pensiunByYear(opdId, tahunKolom, bez.map);
 
     const slotAsnCountR: any[] = await this.asnRepo.manager.query(
       `SELECT a.jabatan_satuan_id AS jsid, count(*)::int AS c
        FROM asn a
        JOIN jabatan_satuan js ON js.id = a.jabatan_satuan_id
        WHERE a.jabatan_satuan_id IS NOT NULL AND js.opd_id = $1
+       ${effectiveIsScoped ? 'AND (js.unit_id IN (' + effectiveScopeUnitIds.map((_, i) => `$${i + 2}`).join(',') + ') OR js.grup_unit_id IN (' + effectiveScopeUnitIds.map((_, i) => `$${i + 2}`).join(',') + '))' : ''}
        GROUP BY a.jabatan_satuan_id`,
-      [opdId]
+      effectiveIsScoped ? [opdId, ...effectiveScopeUnitIds] : [opdId]
     );
     const slotAsnCountMap = new Map<string, number>();
     for (const r of slotAsnCountR) slotAsnCountMap.set(r.jsid, r.c || 0);
@@ -482,6 +827,13 @@ export class PlanningService {
         label: resultRows[0]?.opdName || ''
       },
       status: py.status,
+      // v3.6: jendela edit/kirim per tahun (diatur admin) — null = tanpa batas.
+      jadwal: {
+        editMulai: this.jadwalIso(py.edit_mulai),
+        editSelesai: this.jadwalIso(py.edit_selesai),
+        kirimMulai: this.jadwalIso(py.kirim_mulai),
+        kirimSelesai: this.jadwalIso(py.kirim_selesai),
+      },
       ...(paginated ? { page, limit, totalRows, totalPages: Math.ceil(totalRows / limit) } : {}),
       rows: resultRows,
       locked: lock.length > 0,
@@ -495,10 +847,50 @@ export class PlanningService {
         pensiun: 'BUP per jabatan (otentik SIASN bila tersedia), cap bezetting',
         kebutuhan: 'stok/kumulatif: max(0, abk − bezetting_total + Σpensiun) cap abk per sel (v2.3)',
       },
+      // v3.5: submission status untuk role unit
+      submission: isUnitOperator ? {
+        status: 'draf', // default, akan di-overwrite jika ada submission
+        scopeType: user?.scopeUnitId ? 'unit' : (user?.scopeKecamatan ? 'kecamatan' : null),
+        scopeKey: user?.scopeUnitId || user?.scopeKecamatan,
+        scopeLabel: user?.scopeUnitId ? `UPT` : (user?.scopeKecamatan ? (user.scopeKecamatan === 'LAINNYA' ? 'SD: Lainnya' : `SD Kec. ${user.scopeKecamatan}`) : null),
+        readOnly: false, // akan diupdate di bawah
+        catatan: null
+      } : undefined
     };
 
+    // Ambil submission status aktual dari DB untuk role unit (scope-aware)
+    if (isUnitOperator) {
+      // Tentukan scopeType & scopeKey user ini (sudah dihitung di atas baris 711-718)
+      const scopeType = payload.submission!.scopeType;
+      const scopeKey = payload.submission!.scopeKey;
+      
+      if (scopeType && scopeKey) {
+        const sub = await this.jsRepo.manager.query(`
+          SELECT status, catatan FROM planning_submission 
+          WHERE planning_year_id=$1 AND opd_id=$2
+            AND scope_type=$3::varchar AND scope_key=$4
+        `, [py.id, opdId, scopeType, scopeKey]);
+        if (sub.length) {
+          payload.submission!.status = sub[0].status;
+          payload.submission!.catatan = sub[0].catatan;
+          // readOnly jika sudah dikirim atau diverifikasi
+          payload.submission!.readOnly = sub[0].status === 'dikirim' || sub[0].status === 'verifikasi_dinas';
+        }
+      }
+    }
+
     // v2.6: cache result for next reads (hanya respons lengkap, bukan agregat)
-    if (!paginated) await this.storeSnapshot(py.id, opdId, payload);
+    // v3.5: role unit TIDAK cache snapshot (data per unit, bukan OPD-wide)
+    // P0: mode verifikasi (isVerifyScoped) juga TIDAK boleh menimpa snapshot OPD-wide —
+    // dulu hasil terfilter satu kecamatan (mis. 120 baris) menimpa snapshot penuh (2.831 baris)
+    // sehingga admin lain melihat data tidak lengkap tanpa error.
+    if (!paginated && !isUnitOperator && !isVerifyScoped) await this.storeSnapshot(py.id, opdId, payload);
+
+    // Stage 5: Complete
+    if (jobId || isLarge) {
+      this.progressTracker.update(progressJobId, 5, 'Menyelesaikan');
+      this.progressTracker.complete(progressJobId);
+    }
 
     return payload;
   }
@@ -515,10 +907,22 @@ export class PlanningService {
         (SELECT max(created_at) FROM jabatan_satuan),
         (SELECT max(updated_at) FROM planning_cell),
         (SELECT max(updated_at) FROM organigram_node),
-        (SELECT max(updated_at) FROM planning_group_order)
+        (SELECT max(updated_at) FROM planning_group_order),
+        (SELECT max(updated_at) FROM planning_year),
+        (SELECT max(locked_at) FROM planning_lock),
+        (SELECT max(updated_at) FROM planning_submission),
+        (SELECT max(created_at) FROM planning_submission),
+        (SELECT max(updated_at) FROM jabatan_siasn),
+        (SELECT max(created_at) FROM jabatan_mapping),
+        (SELECT max(created_at) FROM rekap_template_row)
       ) AS w`
     );
     return r[0]?.w ? new Date(r[0].w).toISOString() : null;
+  }
+
+  /** Watermark data bersama — dipakai cache listYears & rekap (ProfilService). */
+  async dataWatermark(): Promise<string | null> {
+    return this.watermark();
   }
 
   private async loadSnapshot(pyId: string, opdId: string): Promise<any | null> {
@@ -558,6 +962,7 @@ export class PlanningService {
 
   /** Invalidation call — invoked after manual saves / ABK edits. pyId=null = all tahun. */
   async invalidateSnapshot(pyId: string | null, opdId?: string): Promise<void> {
+    this.yearsCache.clear(); // invalidate in-memory listYears cache
     if (pyId === null) {
       if (opdId) {
         await this.jsRepo.manager.query(
@@ -716,13 +1121,17 @@ export class PlanningService {
   // Simpan
   // ------------------------------------------------------------------
 
-  async saveCells(tahun: number, opdId: string, items: any[], userId: string, role: string) {
+  async saveCells(tahun: number, opdId: string, items: any[], user: any) {
     const yearR: any[] = await this.jsRepo.manager.query(`SELECT * FROM planning_year WHERE tahun=$1`, [tahun]);
     if (!yearR.length) throw new BadRequestException('Tahun belum dibuat');
     const py = yearR[0];
     if (py.status === 'final') throw new ForbiddenException('Tahun sudah final');
 
-    if (role === 'operator' && opdId) {
+    const userId = user?.id;
+    const role = user?.role;
+
+    // Validasi akses OPD
+    if (['operator', 'upt_kesehatan', 'operator_pendidikan'].includes(role)) {
       const uo: any[] = await this.jsRepo.manager.query(
         `SELECT 1 FROM user_opd WHERE user_id=$1 AND opd_id=$2`,
         [userId, opdId]
@@ -730,100 +1139,158 @@ export class PlanningService {
       if (!uo.length) throw new ForbiddenException('OPD tidak diizinkan');
     }
 
+    // Cek status submission untuk role unit - scope-aware
+    if (['upt_kesehatan', 'operator_pendidikan'].includes(role)) {
+      // Resolve scope unit IDs first
+      const scopeUnitIds = await this.resolveScopeUnitIds(user, opdId);
+      if (scopeUnitIds.length > 0) {
+        let scopeType = 'unit';
+        let scopeKey: string;
+        
+        if (role === 'operator_pendidikan' && user.scopeKecamatan) {
+          scopeType = 'kecamatan';
+          scopeKey = user.scopeKecamatan;
+        } else if (scopeUnitIds.length === 1) {
+          scopeKey = scopeUnitIds[0];
+        } else {
+          scopeKey = scopeUnitIds[0]; // fallback
+        }
+        
+        const sub = await this.jsRepo.manager.query(`
+          SELECT status FROM planning_submission 
+          WHERE planning_year_id=$1 AND opd_id=$2 AND scope_type=$3::varchar AND scope_key=$4
+        `, [py.id, opdId, scopeType, scopeKey]);
+        if (sub.length) {
+          const status = sub[0].status;
+          if (status === 'dikirim' || status === 'verifikasi_dinas') {
+            throw new ForbiddenException(`Usulan sudah ${status}, tidak bisa diedit`);
+          }
+        }
+      }
+    }
+
+    // Resolve scope unit IDs untuk validasi item
+    const scopeUnitIds = await this.resolveScopeUnitIds(user, opdId);
+    const isScoped = scopeUnitIds.length > 0;
+
     // v2.6: preload ABK + bezetting ONCE (eliminates per-item bezetting queries).
     // v2.7: pakai VIEW js_bezetting (single source of truth)
     const metaRows: any[] = await this.jsRepo.manager.query(
-      `SELECT v.jabatan_satuan_id AS id, js.abk, v.bezetting_total AS bez_total
+      `SELECT v.jabatan_satuan_id AS id, js.abk, v.bezetting_total AS bez_total,
+              js.unit_id, js.grup_unit_id
        FROM js_bezetting v
        JOIN jabatan_satuan js ON js.id = v.jabatan_satuan_id
        WHERE v.opd_id = $1`,
       [opdId]
     );
     const abkMap = new Map<string, number>();
+    const bezMap = new Map<string, number>();
+    const scopeCheckMap = new Map<string, { unitId: string; grupUnitId: string | null }>();
     for (const r of metaRows) {
       abkMap.set(r.id, parseInt(r.abk) || 0);
+      bezMap.set(r.id, parseInt(r.bez_total) || 0);
+      scopeCheckMap.set(r.id, { unitId: r.unit_id, grupUnitId: r.grup_unit_id });
     }
 
+    // Transaksi batch: semua penulisan dalam satu transaksi DB.
+    // - Savepoint per item: pasangan (planning_cell + planning_prioritas) untuk satu
+    //   jabatan bersifat atomik; satu item gagal tidak membatalkan item lain,
+    //   dan kegagalan fatal di tengah batch me-rollback seluruh batch yang belum commit.
+    // - Auto-calc membaca planning_cell lewat manager transaksi yang sama, sehingga
+    //   penulisan item sebelumnya dalam batch yang sama terlihat (konsisten).
     let saved = 0,
       failed = 0;
-    for (const it of items) {
-      try {
-        if (it.tahunTarget !== undefined && (it.pensiun !== undefined || it.kebutuhan !== undefined)) {
-          const abkVal = abkMap.get(it.jabatanSatuanId) || 0;
-          const pensiunVal = it.pensiun !== undefined ? Math.min(Math.max(0, parseInt(it.pensiun) || 0), abkVal) : null;
-          
-          let kebutuhanVal: number | null;
-          if (it.kebutuhan !== undefined) {
-            // Manual override oleh user
-            kebutuhanVal = Math.min(Math.max(0, parseInt(it.kebutuhan) || 0), abkVal);
-          } else if (it.pensiun !== undefined) {
-            // Auto-calc: hitung kebutuhan kumulatif dari DB (pensiun tahun-tahun sebelumnya + yang baru)
-            const allPensiun: any[] = await this.jsRepo.manager.query(
-              `SELECT tahun_target, pensiun FROM planning_cell 
-               WHERE planning_year_id=$1 AND jabatan_satuan_id=$2
-               ORDER BY tahun_target`,
-              [py.id, it.jabatanSatuanId]
-            );
-            // Bezetting total dari view
-            const bezRow: any[] = await this.jsRepo.manager.query(
-              `SELECT COALESCE(bezetting_total, 0) AS bez FROM js_bezetting WHERE jabatan_satuan_id=$1`,
-              [it.jabatanSatuanId]
-            );
-            const bezTotal = parseInt(bezRow[0]?.bez) || 0;
-            
-            // Hitung akumulasi pensiun sampai tahun target (termasuk yang baru dikirim)
-            let akumPensiun = 0;
-            for (const p of allPensiun) {
-              const tahunP = parseInt(p.tahun_target);
-              if (tahunP > it.tahunTarget) break;
-              const val = (tahunP === it.tahunTarget && pensiunVal !== null) ? pensiunVal : (parseInt(p.pensiun) || 0);
-              akumPensiun += val;
+    if (items.length > 0) {
+      await this.jsRepo.manager.transaction(async (manager) => {
+        for (const it of items) {
+          // Validasi scope untuk role unit (in-memory dari preload, tanpa query per item)
+          if (isScoped && it.jabatanSatuanId) {
+            const sc = scopeCheckMap.get(it.jabatanSatuanId);
+            const inScope = !!sc && (scopeUnitIds.includes(sc.unitId) || (sc.grupUnitId && scopeUnitIds.includes(sc.grupUnitId)));
+            if (!inScope) {
+              failed++;
+              continue; // skip item di luar scope
             }
-            const staff = Math.max(0, bezTotal - akumPensiun);
-            const need = Math.max(0, abkVal - staff);
-            kebutuhanVal = Math.min(need, abkVal);
-          } else {
-            kebutuhanVal = null;
           }
 
-          await this.jsRepo.manager.query(
-            `INSERT INTO planning_cell(
-                planning_year_id, jabatan_satuan_id, tahun_target,
-                pensiun, kebutuhan, prioritas, source, pensiun_source, kebutuhan_source, updated_by
-              )
-              VALUES($1,$2,$3,
-                COALESCE($4, 0), COALESCE($5, 0), $6, 'manual',
-                CASE WHEN $4 IS NULL THEN 'sistem' ELSE 'manual' END,
-                CASE WHEN $5 IS NULL THEN 'sistem' ELSE 'manual' END,
-                $7
-              )
-              ON CONFLICT (planning_year_id, jabatan_satuan_id, tahun_target) DO UPDATE SET
-                pensiun = COALESCE($4, planning_cell.pensiun),
-                kebutuhan = COALESCE($5, planning_cell.kebutuhan),
-                pensiun_source = CASE WHEN $4 IS NULL THEN planning_cell.pensiun_source ELSE 'manual' END,
-                kebutuhan_source = CASE WHEN $5 IS NULL THEN planning_cell.kebutuhan_source ELSE 'manual' END,
-                source = CASE WHEN $4 IS NULL AND $5 IS NULL THEN planning_cell.source ELSE 'manual' END,
-                updated_by = $7, updated_at = now()`,
-            [py.id, it.jabatanSatuanId, it.tahunTarget, pensiunVal, kebutuhanVal, it.prioritas ?? null, userId]
-          );
-        }
+          await manager.query(`SAVEPOINT sp_item`);
+          try {
+            if (it.tahunTarget !== undefined && (it.pensiun !== undefined || it.kebutuhan !== undefined)) {
+              const abkVal = abkMap.get(it.jabatanSatuanId) || 0;
+              const pensiunVal = it.pensiun !== undefined ? Math.min(Math.max(0, parseInt(it.pensiun) || 0), abkVal) : null;
 
-        if (it.prioritas !== undefined && it.jabatanSatuanId) {
-          await this.jsRepo.manager.query(
-            `INSERT INTO planning_prioritas(planning_year_id, jabatan_satuan_id, prioritas)
-             VALUES($1,$2,$3)
-             ON CONFLICT (planning_year_id, jabatan_satuan_id)
-             DO UPDATE SET prioritas=$3`,
-            [py.id, it.jabatanSatuanId, it.prioritas === null ? null : it.prioritas]
-          );
+              let kebutuhanVal: number | null;
+              if (it.kebutuhan !== undefined) {
+                // Manual override oleh user
+                kebutuhanVal = Math.min(Math.max(0, parseInt(it.kebutuhan) || 0), abkVal);
+              } else if (it.pensiun !== undefined) {
+                // Auto-calc: hitung kebutuhan kumulatif dari DB (pensiun tahun-tahun sebelumnya + yang baru)
+                const allPensiun: any[] = await manager.query(
+                  `SELECT tahun_target, pensiun FROM planning_cell
+                   WHERE planning_year_id=$1 AND jabatan_satuan_id=$2
+                   ORDER BY tahun_target`,
+                  [py.id, it.jabatanSatuanId]
+                );
+                const bezTotal = bezMap.get(it.jabatanSatuanId) || 0;
+
+                // Hitung akumulasi pensiun sampai tahun target (termasuk yang baru dikirim)
+                let akumPensiun = 0;
+                for (const p of allPensiun) {
+                  const tahunP = parseInt(p.tahun_target);
+                  if (tahunP > it.tahunTarget) break;
+                  const val = (tahunP === it.tahunTarget && pensiunVal !== null) ? pensiunVal : (parseInt(p.pensiun) || 0);
+                  akumPensiun += val;
+                }
+                const staff = Math.max(0, bezTotal - akumPensiun);
+                const need = Math.max(0, abkVal - staff);
+                kebutuhanVal = Math.min(need, abkVal);
+              } else {
+                kebutuhanVal = null;
+              }
+
+              await manager.query(
+                `INSERT INTO planning_cell(
+                    planning_year_id, jabatan_satuan_id, tahun_target,
+                    pensiun, kebutuhan, prioritas, source, pensiun_source, kebutuhan_source, updated_by
+                  )
+                  VALUES($1,$2,$3,
+                    COALESCE($4, 0), COALESCE($5, 0), $6, 'manual',
+                    CASE WHEN $4 IS NULL THEN 'sistem' ELSE 'manual' END,
+                    CASE WHEN $5 IS NULL THEN 'sistem' ELSE 'manual' END,
+                    $7
+                  )
+                  ON CONFLICT (planning_year_id, jabatan_satuan_id, tahun_target) DO UPDATE SET
+                    pensiun = COALESCE($4, planning_cell.pensiun),
+                    kebutuhan = COALESCE($5, planning_cell.kebutuhan),
+                    pensiun_source = CASE WHEN $4 IS NULL THEN planning_cell.pensiun_source ELSE 'manual' END,
+                    kebutuhan_source = CASE WHEN $5 IS NULL THEN planning_cell.kebutuhan_source ELSE 'manual' END,
+                    source = CASE WHEN $4 IS NULL AND $5 IS NULL THEN planning_cell.source ELSE 'manual' END,
+                    updated_by = $7, updated_at = now()`,
+                [py.id, it.jabatanSatuanId, it.tahunTarget, pensiunVal, kebutuhanVal, it.prioritas ?? null, userId]
+              );
+            }
+
+            if (it.prioritas !== undefined && it.jabatanSatuanId) {
+              await manager.query(
+                `INSERT INTO planning_prioritas(planning_year_id, jabatan_satuan_id, prioritas)
+                 VALUES($1,$2,$3)
+                 ON CONFLICT (planning_year_id, jabatan_satuan_id)
+                 DO UPDATE SET prioritas=$3`,
+                [py.id, it.jabatanSatuanId, it.prioritas === null ? null : it.prioritas]
+              );
+            }
+            await manager.query(`RELEASE SAVEPOINT sp_item`);
+            saved++;
+          } catch {
+            await manager.query(`ROLLBACK TO SAVEPOINT sp_item`);
+            await manager.query(`RELEASE SAVEPOINT sp_item`);
+            failed++;
+          }
         }
-        saved++;
-      } catch {
-        failed++;
-      }
+      });
     }
 
-    // Manual save → snapshot per OPD stale
+    // Manual save → snapshot per OPD stale (setelah transaksi commit)
     if (saved > 0) await this.invalidateSnapshot(py.id, opdId);
 
     return { saved, failed, message: failed === 0 ? 'Tersimpan' : `${failed} gagal` };
@@ -909,11 +1376,99 @@ export class PlanningService {
     return { ok: true };
   }
 
+  // ------------------------------------------------------------------
+  // v3.6: Jadwal edit & kirim per tahun perencanaan (diatur admin)
+  // ------------------------------------------------------------------
+
+  private jadwalIso(v: any): string | null {
+    if (!v) return null;
+    let d = v instanceof Date ? v : new Date(v);
+    if (Number.isNaN(d.getTime()) && typeof v === 'string') {
+      // Format mentah pg, mis. "2026-12-20 00:00:00+07" — normalisasi agar terbaca.
+      const s = v.trim().replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00');
+      d = new Date(s);
+    }
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+
+  /** Tanggal `YYYY-MM-DD` dari input admin: mulai = 00:00, selesai = akhir hari 23:59:59.999. */
+  private parseJadwalDate(value: any, endOfDay: boolean): Date | null {
+    if (value === null || value === undefined || String(value).trim() === '') return null;
+    const s = String(value).trim();
+    const iso = /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T${endOfDay ? '23:59:59.999' : '00:00:00'}` : s;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) throw new BadRequestException(`Tanggal tidak valid: ${value}`);
+    return d;
+  }
+
+  async updateJadwal(tahun: number, body: any) {
+    const yearR: any[] = await this.jsRepo.manager.query(`SELECT id FROM planning_year WHERE tahun=$1`, [tahun]);
+    if (!yearR.length) throw new BadRequestException('Tahun belum dibuat');
+
+    const editMulai = this.parseJadwalDate(body?.editMulai ?? body?.edit_mulai, false);
+    const editSelesai = this.parseJadwalDate(body?.editSelesai ?? body?.edit_selesai, true);
+    const kirimMulai = this.parseJadwalDate(body?.kirimMulai ?? body?.kirim_mulai, false);
+    const kirimSelesai = this.parseJadwalDate(body?.kirimSelesai ?? body?.kirim_selesai, true);
+
+    if (editMulai && editSelesai && editSelesai < editMulai) {
+      throw new BadRequestException('Tanggal selesai edit harus >= tanggal mulai edit');
+    }
+    if (kirimMulai && kirimSelesai && kirimSelesai < kirimMulai) {
+      throw new BadRequestException('Tanggal selesai kirim harus >= tanggal mulai kirim');
+    }
+
+    await this.jsRepo.manager.query(
+      `UPDATE planning_year
+          SET edit_mulai=$2, edit_selesai=$3, kirim_mulai=$4, kirim_selesai=$5, updated_at=now()
+        WHERE tahun=$1`,
+      [tahun, editMulai, editSelesai, kirimMulai, kirimSelesai]
+    );
+    // Baca ulang lewat SELECT * (jalur yang sama dengan detail/years) untuk respons.
+    const row = await this.getYearByTahun(tahun);
+    // Jadwal tampil di detail (snapshot) → invalidasi snapshot tahun ini.
+    await this.invalidateSnapshot(yearR[0].id);
+    return {
+      ok: true,
+      tahun,
+      jadwal: {
+        editMulai: this.jadwalIso(row?.edit_mulai),
+        editSelesai: this.jadwalIso(row?.edit_selesai),
+        kirimMulai: this.jadwalIso(row?.kirim_mulai),
+        kirimSelesai: this.jadwalIso(row?.kirim_selesai),
+      },
+    };
+  }
+
   // --- Mapping Manual ---
 
+  /**
+   * Guard scope baca mapping (manual/linked/slots/candidates):
+   * - tanpa user (pemanggilan internal) → tidak dibatasi.
+   * - role unit (upt_kesehatan/operator_pendidikan) → 403 (halaman mapping admin-only di UI).
+   * - operator OPD → hanya OPD-nya; 'all'/OPD lain dipetakan/ditolak, tidak pernah semua OPD.
+   * - admin → sesuai permintaan ('all'/undefined = semua OPD).
+   */
+  private resolveMappingOpd(user: any, requestedOpdId?: string | null): string | undefined {
+    if (!user) return requestedOpdId && requestedOpdId !== 'all' ? requestedOpdId : undefined;
+    if (isUnitRole(user)) {
+      throw new ForbiddenException('Mapping hanya untuk admin/operator OPD');
+    }
+    if (isAdmin(user)) {
+      return requestedOpdId && requestedOpdId !== 'all' ? requestedOpdId : undefined;
+    }
+    const own: string[] = Array.isArray(user.opdIds) ? user.opdIds : [];
+    if (!own.length) throw new ForbiddenException('User tidak memiliki OPD');
+    if (requestedOpdId && requestedOpdId !== 'all' && !own.includes(requestedOpdId)) {
+      throw new ForbiddenException('OPD tidak diizinkan');
+    }
+    return own[0];
+  }
+
   /** v3.0: Opsi slot ringan untuk dropdown — tanpa mengunduh seluruh detail. */
-  async getSlotOptions(opdId: string, q?: string, limit = 50) {
-    if (!opdId || opdId === 'all') return [];
+  async getSlotOptions(opdId: string, q?: string, limit = 50, user?: any) {
+    const scopedOpdId = this.resolveMappingOpd(user, opdId);
+    if (!scopedOpdId || scopedOpdId === 'all') return [];
+    opdId = scopedOpdId;
     const params: any[] = [opdId];
     let where = `js.opd_id = $1`;
     if (q && q.trim()) {
@@ -940,7 +1495,8 @@ export class PlanningService {
    * - `opdId` = 'all' / undefined → semua OPD
    * - `unitFilter` = 'all' (default) / 'unmapped' (hanya ASN yang belum punya unit di DB)
    */
-  async listMappingManual(opdId?: string, includeAuto = false, unitFilter: 'all' | 'unmapped' = 'all') {
+  async listMappingManual(opdId?: string, includeAuto = false, unitFilter: 'all' | 'unmapped' = 'all', user?: any) {
+    opdId = this.resolveMappingOpd(user, opdId);
     const baseWhere = includeAuto
       ? `a.mapping_status IN ('unlinked','review','exception','unmapped')`
       : `(a.jabatan_satuan_id IS NULL OR a.mapping_status IN ('review','unlinked','exception','unmapped'))`;
@@ -987,7 +1543,8 @@ export class PlanningService {
   }
 
   /** v2.9: Linked ASN per OPD — untuk tab "Terpetakan" di MappingManualPage (audit/pindah slot). */
-  async listMappingLinked(opdId?: string) {
+  async listMappingLinked(opdId?: string, user?: any) {
+    opdId = this.resolveMappingOpd(user, opdId);
     const base = `SELECT a.nip, a.nama, a.jenis,
                  j.nama AS slot_jabatan, o.nama AS opd_name, u.nama AS unit_name,
                  a.mapping_status, a.match_source, a.match_confidence,
@@ -1097,7 +1654,10 @@ export class PlanningService {
   }
 
   /** v2.8: Get candidates for an ASN — ranked by ID matching + unit fit. */
-  async getCandidatesForAsn(asnNip: string, limit = 10) {
+  async getCandidatesForAsn(asnNip: string, limit = 10, user?: any) {
+    if (user && isUnitRole(user)) {
+      throw new ForbiddenException('Mapping hanya untuk admin/operator OPD');
+    }
     const asn: any[] = await this.asnRepo.manager.query(
       `SELECT a.nip, a.jabatan_simeg_id, a.unor_simeg_id, a.unorinduk_simeg_id,
               a.jabatan_nama, a.unit_id, u.opd_id, a.mapping_status,
@@ -1117,6 +1677,10 @@ export class PlanningService {
     const a = asn[0];
     const opdId = a.opd_id;
     if (!opdId) return [];
+    // Operator OPD hanya boleh kandidat untuk ASN di OPD-nya sendiri.
+    if (user && !isAdmin(user) && !(Array.isArray(user.opdIds) && user.opdIds.includes(opdId))) {
+      throw new ForbiddenException('OPD tidak diizinkan');
+    }
 
     // Candidates: slots in the same OPD with matching jabatan ID or name
     const sql = `
@@ -1463,13 +2027,29 @@ export class PlanningService {
   }
 
   /** v2.9: Detail ASN per slot — digunakan modal klik bezetting di tabel perencanaan. */
-  async getSlotAsn(jabatanSatuanId: string, opdIds?: string[]) {
-    // Validasi akses OPD
-    if (opdIds && opdIds.length > 0) {
-      const row: any[] = await this.jsRepo.manager.query(
-        `SELECT id, opd_id FROM jabatan_satuan WHERE id=$1`, [jabatanSatuanId]
-      );
-      if (!row.length || !opdIds.includes(row[0].opd_id)) {
+  async getSlotAsn(jabatanSatuanId: string, userOrOpdIds?: any) {
+    // Validasi akses: admin semua; operator OPD-nya; role unit hanya slot dalam scope-nya.
+    // (Argumen array dipertahankan untuk pemanggilan internal lama.)
+    const slotRow: any[] = await this.jsRepo.manager.query(
+      `SELECT id, opd_id, unit_id, grup_unit_id FROM jabatan_satuan WHERE id=$1`, [jabatanSatuanId]
+    );
+    if (Array.isArray(userOrOpdIds)) {
+      if (userOrOpdIds.length > 0) {
+        if (!slotRow.length || !userOrOpdIds.includes(slotRow[0].opd_id)) {
+          throw new ForbiddenException('Akses diluar OPD Anda');
+        }
+      }
+    } else if (userOrOpdIds) {
+      const user = userOrOpdIds;
+      if (!slotRow.length) throw new ForbiddenException('Akses diluar OPD Anda');
+      const slot = slotRow[0];
+      if (isAdmin(user)) {
+        // bebas
+      } else if (isUnitRole(user)) {
+        const scopeIds = await this.resolveScopeUnitIds(user, slot.opd_id);
+        const inScope = scopeIds.includes(slot.unit_id) || (slot.grup_unit_id && scopeIds.includes(slot.grup_unit_id));
+        if (!inScope) throw new ForbiddenException('Akses diluar unit Anda');
+      } else if (!(Array.isArray(user.opdIds) && user.opdIds.includes(slot.opd_id))) {
         throw new ForbiddenException('Akses diluar OPD Anda');
       }
     }

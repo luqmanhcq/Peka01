@@ -9,25 +9,29 @@ class LoginDto {
   @IsString() @MinLength(1) password: string;
 }
 
+class RefreshTokenDto {
+  @IsString() @MinLength(1) refreshToken: string;
+}
+
 @Controller('auth')
 export class AuthController {
   constructor(private auth: AuthService) {}
 
   @IsPublic()
   @Post('login')
-  async login(@Body() dto: LoginDto) {
-    return this.auth.login(dto.username, dto.password);
+  async login(@Body() dto: LoginDto, @Req() req: any) {
+    return this.auth.login(dto.username, dto.password, req?.ip);
   }
 
   @IsPublic()
   @Post('refresh')
-  async refresh(@Body() body: { refreshToken: string }) {
+  async refresh(@Body() body: RefreshTokenDto) {
     return this.auth.refresh(body.refreshToken);
   }
 
   @UseGuards(JwtAuthGuard)
   @Post('logout')
-  async logout(@Body() body: { refreshToken: string }) {
+  async logout(@Body() body: RefreshTokenDto) {
     await this.auth.logout(body.refreshToken);
     return { ok: true };
   }

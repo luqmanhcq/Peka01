@@ -11,6 +11,10 @@ import { PlanningService } from '../planning/planning.service';
 
 @Injectable()
 export class ProfilDaerahService {
+  // Cache in-memory hasil rekap per (tahun+opd), divalidasi watermark data bersama.
+  // Rekap template membaca seluruh slot aktif (~430ms) — hasil sama untuk data sama.
+  private rekapCache = new Map<string, { ver: string | null; data: any }>();
+
   constructor(
     @InjectRepository(Opd) private opdRepo: Repository<Opd>,
     private planningService: PlanningService
@@ -80,6 +84,49 @@ export class ProfilDaerahService {
     return { tahun, data: rows[0] };
   }
 
+  /** Ambil ringkasan perencanaan (bezetting PNS/CPNS/PPPK + BUP TA) untuk auto-fill profil. */
+  async getPlanningSummary(tahun: number) {
+    // Ambil planning_year_id
+    const yr: any[] = await this.opdRepo.manager.query(
+      `SELECT id FROM planning_year WHERE tahun=$1`, [tahun]
+    );
+    if (!yr.length) {
+      return {
+        total_pns: 0,
+        total_cpns: 0,
+        total_pppk: 0,
+        total_asn: 0,
+        bup_ta: 0,
+      };
+    }
+
+    // Gunakan bezettingMap dari PlanningService (private, akses via bracket notation)
+    const bez = await this.planningService['bezettingMap']();
+    let totalPns = 0, totalCpns = 0, totalPppk = 0;
+    for (const v of bez.map.values()) {
+      totalPns += v.pns || 0;
+      totalCpns += v.cpns || 0;
+      totalPppk += v.pppk || 0;
+    }
+    const totalAsn = totalPns + totalCpns + totalPppk;
+
+    // Hitung BUP TA (pensiun tahun berjalan) via pensiunByYear
+    const tahunKolom = [tahun, tahun + 1, tahun + 2, tahun + 3, tahun + 4];
+    const pensiunMap = await this.planningService['pensiunByYear']('', tahunKolom, bez.map);
+    let bupTa = 0;
+    for (const counts of pensiunMap.values()) {
+      bupTa += counts[tahun] || 0;
+    }
+
+    return {
+      total_pns: totalPns,
+      total_cpns: totalCpns,
+      total_pppk: totalPppk,
+      total_asn: totalAsn,
+      bup_ta: bupTa,
+    };
+  }
+
   async saveProfil(tahun: number, payload: Record<string, any>, updatedBy: string) {
     const fields = [
       'nama_daerah', 'kondisi_geografis',
@@ -88,7 +135,7 @@ export class ProfilDaerahService {
       'pad', 'belanja_aparatur', 'belanja_publik', 'pdrb',
       'jumlah_penduduk',
       'jml_kebutuhan', 'jml_pns', 'jml_cpns', 'jml_pppk',
-      'jml_pns_maret', 'bup_ta',
+      'jml_asn', 'bup_ta',
     ];
     // Pastikan profil ada
     await this.opdRepo.manager.query(
@@ -356,7 +403,19 @@ export class ProfilDaerahService {
   }
 
   async rekap(tahun: number, opdId?: string) {
-    return opdId ? this.rekapOpd(tahun, opdId) : this.rekapTemplate(tahun);
+    const cacheKey = `${tahun}:${opdId || 'all'}`;
+    const verBefore = await this.planningService.dataWatermark();
+    const hit = this.rekapCache.get(cacheKey);
+    if (hit && hit.ver === verBefore) {
+      return JSON.parse(JSON.stringify(hit.data));
+    }
+    const data = opdId ? await this.rekapOpd(tahun, opdId) : await this.rekapTemplate(tahun);
+    const verAfter = await this.planningService.dataWatermark();
+    if (verAfter === verBefore) {
+      if (this.rekapCache.size > 100) this.rekapCache.clear();
+      this.rekapCache.set(cacheKey, { ver: verBefore, data: JSON.parse(JSON.stringify(data)) });
+    }
+    return data;
   }
 
   // ------------------------------------------------------------------

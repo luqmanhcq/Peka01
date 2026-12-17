@@ -1,4 +1,4 @@
-export type Role = 'admin' | 'operator';
+export type Role = 'admin' | 'operator' | 'upt_kesehatan' | 'operator_pendidikan';
 
 export interface AuthUser {
   id: string;
@@ -6,6 +6,10 @@ export interface AuthUser {
   nama: string;
   role: Role;
   opdIds?: string[];
+  /** v3.5: scope role unit (UPT Kesehatan / Operator Pendidikan). */
+  scopeUnitId?: string | null;
+  scopeKecamatan?: string | null;
+  scopeLabel?: string | null;
 }
 
 export interface PlanningOpd {
@@ -125,7 +129,20 @@ export interface PlanningYear {
   id: string;
   tahun: number;
   status: string;
+  /** v3.6: jadwal edit/kirim per tahun (ISO string; null = tanpa batas). */
+  editMulai?: string | null;
+  editSelesai?: string | null;
+  kirimMulai?: string | null;
+  kirimSelesai?: string | null;
   rekap: PlanningRekap;
+}
+
+/** v3.6: jendela edit/kirim satu tahun perencanaan. */
+export interface PlanningJadwal {
+  editMulai: string | null;
+  editSelesai: string | null;
+  kirimMulai: string | null;
+  kirimSelesai: string | null;
 }
 
 export interface SiasnCoverage {
@@ -153,6 +170,17 @@ export interface PlanningDetailResponse {
   siasnCoverage?: SiasnCoverage;
   lastSiasnImportAt?: string | null;
   rumus: { pensiun: string; kebutuhan: string };
+  /** v3.6: jendela edit/kirim tahun ini (null = tanpa batas). */
+  jadwal?: PlanningJadwal;
+  /** v3.5: status usulan milik user unit untuk tahun+OPD ini (hanya role unit). */
+  submission?: {
+    status: SubmissionStatus | string;
+    catatan?: string | null;
+    readOnly?: boolean;
+    scopeType?: 'unit' | 'kecamatan' | null;
+    scopeKey?: string | null;
+    scopeLabel?: string | null;
+  };
 }
 
 export interface UserRecord {
@@ -162,6 +190,43 @@ export interface UserRecord {
   role: Role;
   aktif: boolean;
   opd: { id: string; nama: string }[];
+  /** v3.5: scope role unit. */
+  scopeUnitId?: string | null;
+  scopeKecamatan?: string | null;
+  scopeUnit?: { id: string; nama: string } | null;
+}
+
+/** v3.5: status usulan perencanaan unit. */
+export type SubmissionStatus = 'draf' | 'dikirim' | 'revisi' | 'verifikasi_dinas';
+
+export interface PlanningSubmission {
+  id: string;
+  planning_year_id: string;
+  /** Tahun perencanaan (dari join planning_year; hanya diisi endpoint daftar milik user). */
+  tahun?: number;
+  opd_id: string;
+  opd_nama?: string | null;
+  scope_type: 'unit' | 'kecamatan';
+  scope_key: string;
+  scope_label: string;
+  status: SubmissionStatus;
+  catatan: string | null;
+  submitted_by?: string | null;
+  submitted_at: string | null;
+  verified_by?: string | null;
+  verified_at: string | null;
+  submitter_nama?: string | null;
+  submitter_username?: string | null;
+  verifier_nama?: string | null;
+  unit_nama?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PlanningSubmissionDetail extends PlanningSubmission {
+  tahun: number;
+  tahunKolom: number[];
+  rows: PlanningRow[];
 }
 
 export interface SimpegStatus {

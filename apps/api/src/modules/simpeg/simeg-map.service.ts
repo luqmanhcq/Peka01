@@ -54,6 +54,7 @@ export class SimegMapService {
   async buildMap() {
     const q = (sql: string, p: any[] = []) => this.ds.query(sql, p);
     const norm = (s: string) => String(s || '').toUpperCase().replace(/_+\d*$/, '').replace(/[^A-Z0-9]/g, '');
+    const lc = (s: any) => String(s ?? '').toLowerCase();
 
     // =====================================================================
     // v2.6 PHASE 0 — bridge SIASN ID -> Sipeka (deterministik, O(1))
@@ -66,10 +67,10 @@ export class SimegMapService {
       const uiidN: any[] = await q(`
         SELECT count(*) c FROM (
           INSERT INTO simeg_map(kind, simeg_id, sipeka_id, nama, sumber)
-          SELECT 'unorinduk', js.simeg_unorinduk_id, js.opd_id, o.nama, 'auto'
+          SELECT 'unorinduk', lower(js.simeg_unorinduk_id), js.opd_id, o.nama, 'auto'
             FROM jabatan_satuan js JOIN opd o ON o.id = js.opd_id
            WHERE js.simeg_unorinduk_id IS NOT NULL
-           GROUP BY js.simeg_unorinduk_id, js.opd_id, o.nama
+           GROUP BY lower(js.simeg_unorinduk_id), js.opd_id, o.nama
           ON CONFLICT(kind, simeg_id) DO UPDATE SET
             sipeka_id = CASE WHEN simeg_map.sumber = 'manual' THEN simeg_map.sipeka_id ELSE EXCLUDED.sipeka_id END,
             nama      = CASE WHEN simeg_map.sumber = 'manual' THEN simeg_map.nama ELSE EXCLUDED.nama END
@@ -78,10 +79,10 @@ export class SimegMapService {
       const unorN: any[] = await q(`
         SELECT count(*) c FROM (
           INSERT INTO simeg_map(kind, simeg_id, sipeka_id, nama, sumber)
-          SELECT 'unor', js.simeg_unor_id, js.unit_id, u.nama, 'auto'
+          SELECT 'unor', lower(js.simeg_unor_id), js.unit_id, u.nama, 'auto'
             FROM jabatan_satuan js JOIN unit u ON u.id = js.unit_id
            WHERE js.simeg_unor_id IS NOT NULL
-           GROUP BY js.simeg_unor_id, js.unit_id, u.nama
+           GROUP BY lower(js.simeg_unor_id), js.unit_id, u.nama
           ON CONFLICT(kind, simeg_id) DO UPDATE SET
             sipeka_id = CASE WHEN simeg_map.sumber = 'manual' THEN simeg_map.sipeka_id ELSE EXCLUDED.sipeka_id END,
             nama      = CASE WHEN simeg_map.sumber = 'manual' THEN simeg_map.nama ELSE EXCLUDED.nama END
@@ -90,10 +91,10 @@ export class SimegMapService {
       const jabN: any[] = await q(`
         SELECT count(*) c FROM (
           INSERT INTO simeg_map(kind, simeg_id, sipeka_id, nama, sumber)
-          SELECT 'jabatan', js.simeg_jabatan_id, js.jabatan_id, j.nama, 'auto'
+          SELECT 'jabatan', lower(js.simeg_jabatan_id), js.jabatan_id, j.nama, 'auto'
             FROM jabatan_satuan js JOIN jabatan j ON j.id = js.jabatan_id
            WHERE js.simeg_jabatan_id IS NOT NULL
-           GROUP BY js.simeg_jabatan_id, js.jabatan_id, j.nama
+           GROUP BY lower(js.simeg_jabatan_id), js.jabatan_id, j.nama
           ON CONFLICT(kind, simeg_id) DO UPDATE SET
             sipeka_id = CASE WHEN simeg_map.sumber = 'manual' THEN simeg_map.sipeka_id ELSE EXCLUDED.sipeka_id END,
             nama      = CASE WHEN simeg_map.sumber = 'manual' THEN simeg_map.nama ELSE EXCLUDED.nama END
@@ -123,7 +124,7 @@ export class SimegMapService {
         const n = norm(u.nama_unor);
         const opdId = opdByName.get(n);
         if (!opdId) continue;
-        params.push(u.unor_id, opdId, u.nama_unor);
+        params.push(lc(u.unor_id), opdId, u.nama_unor);
         values.push(`($${params.length - 2}, $${params.length - 1}::uuid, $${params.length})`);
       }
       if (values.length > 0) {
@@ -177,7 +178,7 @@ export class SimegMapService {
     for (const u of unorOpd) {
       const n = norm(u.nama_unor);
       const opdId = opdByName.get(n);
-      if (opdId) parentToOpd.set(u.unor_id, opdId);
+      if (opdId) parentToOpd.set(lc(u.unor_id), opdId);
     }
 
     let unorNew = 0;
@@ -190,7 +191,7 @@ export class SimegMapService {
         let src: 'auto' | 'fuzzy' | null = unitId ? 'auto' : null;
         let review = false;
         if (!unitId) {
-          const parentOpd = u.parent_unor_id ? parentToOpd.get(u.parent_unor_id) : null;
+          const parentOpd = u.parent_unor_id ? parentToOpd.get(lc(u.parent_unor_id)) : null;
           let best: any = null;
           let bestScore = 0;
           let cands = 0;
@@ -208,7 +209,7 @@ export class SimegMapService {
             review = true;
           }
         }
-        resolved.push({ unorId: u.unor_id, unitId, src, review, nama: u.nama_unor });
+        resolved.push({ unorId: lc(u.unor_id), unitId, src, review, nama: u.nama_unor });
       }
       // Batch upsert: all rows in a single query
       const rows = resolved.filter(r => r.unitId);
@@ -244,7 +245,7 @@ export class SimegMapService {
       FROM simeg_unor u
       JOIN simeg_unor_parent p ON p.unor_id = u.unor_id
       WHERE u.level='sub' AND NOT EXISTS (
-        SELECT 1 FROM simeg_map m WHERE m.kind='unor' AND m.simeg_id = u.unor_id
+        SELECT 1 FROM simeg_map m WHERE m.kind='unor' AND m.simeg_id = lower(u.unor_id)
       )`);
     let parentUnitNew = 0;
     for (const r of parentRows) {
@@ -254,7 +255,7 @@ export class SimegMapService {
       // Cari unit Sipeka pertama di OPD ini (fallback unit)
       const u: any[] = await q(`SELECT id FROM unit WHERE opd_id=$1 LIMIT 1`, [parentOpd]);
       if (!u.length) continue;
-      const exists: any[] = await q(`SELECT id, sumber FROM simeg_map WHERE kind='parent-unit' AND simeg_id=$1`, [r.unor_id]);
+      const exists: any[] = await q(`SELECT id, sumber FROM simeg_map WHERE kind='parent-unit' AND simeg_id=$1`, [lc(r.unor_id)]);
       if (exists.length) {
         if (exists[0].sumber === 'manual') continue;
         await q(`UPDATE simeg_map SET sipeka_id=$1, sumber='auto', review=true, nama=$2 WHERE id=$3`,
@@ -265,7 +266,7 @@ export class SimegMapService {
         `INSERT INTO simeg_map(kind, simeg_id, sipeka_id, nama, sumber, review)
          VALUES('parent-unit', $1, $2, $3, 'auto', true)
          ON CONFLICT(kind, simeg_id) DO NOTHING`,
-        [r.unor_id, u[0].id, r.nama_unor]
+        [lc(r.unor_id), u[0].id, r.nama_unor]
       );
       parentUnitNew++;
     }
@@ -298,7 +299,7 @@ export class SimegMapService {
     let jabatanNew = 0;
     for (const s of jabSamples) {
       if (!s.simegJabId || !s.jabNama) continue;
-      const simegJabId = s.simegJabId;
+      const simegJabId = lc(s.simegJabId);
       const sipekaJenis = jenisMap[String(s.jenisJabatan || '').toUpperCase()];
       if (!sipekaJenis) continue;
 
@@ -430,7 +431,7 @@ export class SimegMapService {
        ON CONFLICT(kind, simeg_id)
        DO UPDATE SET sipeka_id = EXCLUDED.sipeka_id, sumber = 'manual', review = false
        RETURNING *`,
-      [body.kind, body.simeg_id, body.sipeka_id, body.nama || null]
+      [body.kind, String(body.simeg_id).toLowerCase(), body.sipeka_id, body.nama || null]
     );
     if (!ins.length) throw new BadRequestException('Gagal membuat mapping');
     this.cache.reload();

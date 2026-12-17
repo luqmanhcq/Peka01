@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuthStore } from '../../store/auth';
 import {
   useOpds,
@@ -12,12 +12,13 @@ import {
   useResetGroupOrder,
 } from '../../hooks/planning';
 import { downloadLaporan } from '../../hooks/profil';
+import { useSubmitUsulan } from '../../hooks/usulan';
 import { Button } from '../../components/ui/button';
 import { Card } from '../../components/ui/card';
 import { Modal } from '../../components/ui/modal';
 import { Select } from '../../components/ui/select';
 import { JenisBadge, Badge } from '../../components/ui/badge';
-import { Skeleton } from '../../components/ui/skeleton';
+import { InlineSpinner, LoadingOverlay } from '../../components/ui/Loading';
 import { notify } from '../../components/ui/toast';
 import {
   Save,
@@ -39,6 +40,8 @@ import {
   FileText,
   FileSpreadsheet,
   Plus,
+  Send,
+  CheckCircle2,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { applyGroupOrder, moveGroupKey, shiftGroupKey } from '../../lib/groupOrder';
@@ -79,8 +82,14 @@ export default function DetailPage({ tahun }: { tahun: number }) {
   const [busy, setBusy] = useState<'pdf' | 'excel' | null>(null);
   const [jenisFilter, setJenisFilter] = useState<JenisFilter>('Semua');
   const [search, setSearch] = useState('');
+  // Pencarian memakai nilai tertunda agar mengetik tetap responsif (input tidak
+  // menunggu re-render ribuan baris selesai) — filter berat memperbarui tabel
+  // di render berikutnya.
+  const deferredSearch = useDeferredValue(search);
 
   const isAdmin = user?.role === 'admin';
+  // v3.6: tombol Kirim hanya untuk role unit (backend submit juga khusus role ini).
+  const isUnitRole = user?.role === 'upt_kesehatan' || user?.role === 'operator_pendidikan';
   const allowedOpdIds = user?.opdIds;
 
   // Pulihkan pilihan OPD dari URL hash (#/planning/2026?opd=…).
@@ -110,10 +119,10 @@ export default function DetailPage({ tahun }: { tahun: number }) {
     const filtered =
       !opds ? [] :
       allowedOpdIds && !isAdmin ? opds.filter((o) => allowedOpdIds.includes(o.id)) : opds;
-    return filtered.map((o) => ({ value: o.id, label: o.nama, group: 'OPD / PERANGKAT DAERAH' }));
+    return filtered.map((o) => ({ value: o.id, label: o.nama }));
   }, [opds, allowedOpdIds, isAdmin]);
 
-  const { data: detail, isLoading, refetch } = usePlanningDetail(tahun, selectedOpd || null);
+  const { data: detail, isLoading, isFetching, refetch } = usePlanningDetail(tahun, selectedOpd || null);
   const saveCells = useSaveCells();
   const lockMut = useLockOpd();
   const unlockMut = useUnlockOpd();
@@ -121,10 +130,17 @@ export default function DetailPage({ tahun }: { tahun: number }) {
   const deleteSlotMut = useDeleteJabatanSatuan();
   const saveOrderMut = useSaveGroupOrder();
   const resetOrderMut = useResetGroupOrder();
+  const submitUsulan = useSubmitUsulan(tahun);
+  const [kirimConfirmOpen, setKirimConfirmOpen] = useState(false);
 
   const [editMap, setEditMap] = useState<Record<string, Record<number, EditableCell>>>({});
   const [prioritasMap, setPrioritasMap] = useState<Record<string, number | null>>({});
   const [collapsedUnits, setCollapsedUnits] = useState<Set<string>>(new Set());
+  const [collapsedDetailKey, setCollapsedDetailKey] = useState<string | null>(null);
+  // Virtualisasi render bertahap: DOM dibatasi maks. renderLimit baris jabatan terbuka.
+  // Baris berikutnya dimuat otomatis saat scroll mendekati bawah (atau tombol "Muat lebih banyak").
+  // Nilai edit tetap aman: sumber kebenaran adalah editMap/prioritasMap (state), bukan DOM.
+  const [renderLimit, setRenderLimit] = useState(400);
   // v3.4: urutan grup (optimistis) + modal atur urutan
   const [orderOverride, setOrderOverride] = useState<string[] | null>(null);
   const [draggingGroup, setDraggingGroup] = useState<string | null>(null);
@@ -154,15 +170,73 @@ export default function DetailPage({ tahun }: { tahun: number }) {
     }
     setEditMap(m);
     setPrioritasMap(pmap);
-    setCollapsedUnits(new Set());
-    setOrderOverride(null);
   }, [detail]);
 
-  // Reset collapsed groups whenever the filter/search changes so rows never stay hidden across tabs.
-  useEffect(() => {
-    setCollapsedUnits(new Set());
+  // Default collapse untuk OPD besar diterapkan SAAT RENDER (sebelum commit),
+  // bukan di effect — effect berjalan setelah render pertama yang membuka semua
+  // grup (2.831 baris / 170rb node), sehingga halaman tetap lambat di muat awal.
+  // Pola "adjust state during render" resmi React untuk nilai turunan dari props/data baru.
+  const detailKey = detail
+    ? `${tahun}:${selectedOpd}:${detail.rows.length}:${detail.rows[0]?.jabatanSatuanId ?? ''}`
+    : null;
+  if (detail && detailKey !== collapsedDetailKey) {
+    setCollapsedDetailKey(detailKey);
+    // OPD besar (mis. Dinas Pendidikan 2.831 baris / 660 grup): default semua grup
+    // tertutup agar halaman langsung ringan. Pengguna membuka grup satu per satu
+    // atau lewat tombol "Buka semua".
+    setCollapsedUnits(
+      detail.rows.length > 500
+        ? new Set(detail.rows.map((r) => r.unit || '(Tanpa Unit)'))
+        : new Set(),
+    );
     setOrderOverride(null);
-  }, [jenisFilter, search]);
+  }
+
+  // Reset collapsed groups whenever the filter/search changes so rows never stay hidden across tabs.
+  // Spinner "Memfilter data…" ditampilkan minimal 250ms setiap perubahan filter/pencarian
+  // (kecuali render pertama) agar perubahan terasa — filter tetap instan di bawah overlay.
+  const [filterLoading, setFilterLoading] = useState(false);
+  const filterMountedRef = useRef(false);
+  const filterTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    setRenderLimit(400); // reset jendela virtualisasi saat filter/pencarian/detail berubah
+    setOrderOverride(null);
+    // Saat memfilter/mencari: buka grup yang cocok — tapi untuk OPD besar hanya
+    // 25 grup pertama (sisanya tetap bisa dibuka lewat header grup / "Buka semua").
+    // Membuka semua grup hasil pencarian pada 2.831 baris membuat halaman membeku.
+    if (detail && (deferredSearch.trim() || jenisFilter !== 'Semua')) {
+      const q = deferredSearch.trim().toLowerCase();
+      const matchingUnits: string[] = [];
+      const seen = new Set<string>();
+      for (const r of detail.rows) {
+        if (jenisFilter !== 'Semua' && r.jenis !== jenisFilter) continue;
+        if (q && !r.jabatan.toLowerCase().includes(q) && !r.unit.toLowerCase().includes(q)) continue;
+        const u = r.unit || '(Tanpa Unit)';
+        if (!seen.has(u)) { seen.add(u); matchingUnits.push(u); }
+      }
+      const cap = detail.rows.length > 500 ? 25 : matchingUnits.length;
+      const expand = new Set(matchingUnits.slice(0, cap));
+      setCollapsedUnits((prev) => {
+        const next = new Set(prev);
+        for (const u of expand) next.delete(u);
+        return next;
+      });
+    }
+    if (!filterMountedRef.current) {
+      filterMountedRef.current = true;
+      return;
+    }
+    setFilterLoading(true);
+    if (filterTimerRef.current) window.clearTimeout(filterTimerRef.current);
+    filterTimerRef.current = window.setTimeout(() => setFilterLoading(false), 250);
+  }, [jenisFilter, deferredSearch, detail]);
+
+  useEffect(
+    () => () => {
+      if (filterTimerRef.current) window.clearTimeout(filterTimerRef.current);
+    },
+    []
+  );
 
   /** Hitung kebutuhan kumulatif untuk tahun startYear dan setelahnya. */
   const autoCalcKebutuhan = (jsId: string, startYear: number, pensiunBaru: number) => {
@@ -252,9 +326,9 @@ export default function DetailPage({ tahun }: { tahun: number }) {
     return prioritasMap[jsId] !== row.prioritas;
   };
 
-  const handleSaveAll = async () => {
-    if (!detail) return;
-    const opdId = selectedOpd || detail.rows[0]?.opdId || '';
+  /** Payload perubahan belum tersimpan — dipakai tombol Simpan dan Kirim Usulan. */
+  const buildDirtyItems = (): any[] => {
+    if (!detail) return [];
     const items: any[] = [];
 
     detail.rows.forEach((row) => {
@@ -278,6 +352,14 @@ export default function DetailPage({ tahun }: { tahun: number }) {
       }
     });
 
+    return items;
+  };
+
+  const handleSaveAll = async () => {
+    if (!detail) return;
+    const opdId = selectedOpd || detail.rows[0]?.opdId || '';
+    const items = buildDirtyItems();
+
     if (items.length === 0) return;
     try {
       const res = await saveCells.mutateAsync({ tahun, opdId, items });
@@ -285,6 +367,22 @@ export default function DetailPage({ tahun }: { tahun: number }) {
       refetch();
     } catch {
       notify.error('Gagal menyimpan perubahan');
+    }
+  };
+
+  /** v3.6: kirim usulan tahun ini (perubahan belum disimpan ikut terkirim). */
+  const handleKirimUsulan = async () => {
+    if (!detail) return;
+    const items = buildDirtyItems();
+    try {
+      await submitUsulan.mutateAsync(items);
+      notify.success(`Usulan tahun ${tahun} berhasil dikirim`);
+      setKirimConfirmOpen(false);
+      refetch();
+    } catch (err: any) {
+      const msg = err?.response?.data?.message;
+      notify.error(Array.isArray(msg) ? msg[0] : msg || 'Gagal mengirim usulan');
+      refetch();
     }
   };
 
@@ -304,6 +402,41 @@ export default function DetailPage({ tahun }: { tahun: number }) {
   const tahunKolom = detail?.tahunKolom ?? [tahun];
   const locked = detail?.locked ?? false;
 
+  // v3.6: status tombol Kirim per (tahun + OPD yang sedang dibuka).
+  // Status kirim didahulukan atas masa kirim: 2026 yang sudah dikirim tetap
+  // "Sudah Dikirim" walau masa kirimnya lewat; 2027 yang belum dikirim tetap aktif.
+  const fmtTanggalId = (d: Date) =>
+    d.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+  const submissionStatus = detail?.submission?.status ?? 'draf';
+  const kirimMulaiDate = detail?.jadwal?.kirimMulai ? new Date(detail.jadwal.kirimMulai) : null;
+  const kirimSelesaiDate = detail?.jadwal?.kirimSelesai ? new Date(detail.jadwal.kirimSelesai) : null;
+  const nowForKirim = new Date();
+  const dalamMasaKirim =
+    (!kirimMulaiDate || nowForKirim >= kirimMulaiDate) &&
+    (!kirimSelesaiDate || nowForKirim <= kirimSelesaiDate);
+  const sudahKirim = submissionStatus === 'dikirim' || submissionStatus === 'verifikasi_dinas';
+  const kirimLabel =
+    submissionStatus === 'dikirim'
+      ? 'Sudah Dikirim'
+      : submissionStatus === 'verifikasi_dinas'
+        ? 'Sudah Diverifikasi'
+        : submissionStatus === 'revisi'
+          ? 'Kirim Ulang Usulan'
+          : 'Kirim Usulan';
+  const kirimDisabledReason: string | null = sudahKirim
+    ? submissionStatus === 'dikirim'
+      ? 'Usulan tahun ini sudah dikirim dan menunggu verifikasi'
+      : 'Usulan tahun ini sudah diverifikasi dinas'
+    : !dalamMasaKirim
+      ? kirimMulaiDate && nowForKirim < kirimMulaiDate
+        ? `Masa kirim dimulai ${fmtTanggalId(kirimMulaiDate)}`
+        : `Masa kirim berakhir ${kirimSelesaiDate ? fmtTanggalId(kirimSelesaiDate) : ''}`.trim()
+      : locked
+        ? 'OPD terkunci — hubungi admin untuk membuka kunci'
+        : detail?.status === 'final'
+          ? `Tahun ${tahun} sudah difinalisasi`
+          : null;
+
   const resolveUnit = (row: PlanningRow): string => row.unit || '(Tanpa Unit)';
 
   const visibleRows = useMemo<DisplayRow[]>(() => {
@@ -311,14 +444,14 @@ export default function DetailPage({ tahun }: { tahun: number }) {
     return detail.rows
       .filter((r) => {
         if (jenisFilter !== 'Semua' && r.jenis !== jenisFilter) return false;
-        if (search.trim()) {
-          const q = search.trim().toLowerCase();
+        if (deferredSearch.trim()) {
+          const q = deferredSearch.trim().toLowerCase();
           if (!r.jabatan.toLowerCase().includes(q) && !r.unit.toLowerCase().includes(q)) return false;
         }
         return true;
       })
       .map((r) => ({ ...r, displayUnit: resolveUnit(r) }));
-  }, [detail, jenisFilter, search]);
+  }, [detail, jenisFilter, deferredSearch]);
 
   // v3.4: grup memakai groupKey dari API. API sudah mengembalikan baris dalam urutan
   // final (urutan kustom admin + fallback Excel), jadi UI tidak meng-sort ulang.
@@ -368,13 +501,43 @@ export default function DetailPage({ tahun }: { tahun: number }) {
     !locked &&
     detail?.status !== 'final' &&
     jenisFilter === 'Semua' &&
-    !search.trim() &&
+    !deferredSearch.trim() &&
     !saveOrderMut.isPending;
 
   const orderedGroups = useMemo(
     () => applyGroupOrder(grouped, orderOverride),
     [grouped, orderOverride]
   );
+
+  // Jendela virtualisasi: susun grup yang benar-benar dirender (urut scroll).
+  // Grup tertutup hanya me-render header; grup terbuka dibatasi renderLimit baris kumulatif.
+  // Grup sesudah jendela penuh tidak dirender sama sekali sampai pengguna scroll/memuat lebih banyak.
+  const { windowedGroups, expandedTotalRows, renderedDataRows } = useMemo(() => {
+    let budget = renderLimit;
+    let expandedTotal = 0;
+    let rendered = 0;
+    let exhausted = false;
+    const gs: Array<{
+      groupKey: string; unit: string; level: number; urut: number; customOrder: boolean;
+      rows: DisplayRow[]; visibleRows: DisplayRow[]; collapsed: boolean;
+    }> = [];
+    for (const g of orderedGroups) {
+      const collapsed = collapsedUnits.has(g.unit);
+      if (!collapsed) expandedTotal += g.rows.length;
+      if (exhausted) continue; // di luar jendela — tidak dirender
+      if (collapsed) {
+        gs.push({ ...g, visibleRows: [], collapsed: true });
+        continue;
+      }
+      const slice = g.rows.slice(0, Math.max(0, budget));
+      budget -= slice.length;
+      rendered += slice.length;
+      gs.push({ ...g, visibleRows: slice, collapsed: false });
+      if (slice.length < g.rows.length) exhausted = true;
+    }
+    return { windowedGroups: gs, expandedTotalRows: expandedTotal, renderedDataRows: rendered };
+  }, [orderedGroups, collapsedUnits, renderLimit]);
+  const hasMoreRows = expandedTotalRows > renderedDataRows;
 
   const applyOrder = (keys: string[]) => {
     if (!selectedOpd) return;
@@ -513,6 +676,17 @@ export default function DetailPage({ tahun }: { tahun: number }) {
   const nKebutuhan = tahunKolom.length;
   const totalCols = 2 + 1 + nBezet + nPensiun + nKebutuhan + 1; // unit,jab,abk,bezet,pensiun,keb,prio
 
+  // Loading states: buka halaman / ganti OPD (refetch) / filter berubah.
+  const selectedOpdLabel =
+    opdOptions.find((o) => o.value === selectedOpd)?.label ?? detail?.opd.label ?? '';
+  const isInitialLoading = isLoading && !detail;
+  const isRefetchingDetail = isFetching && !!detail && !isLoading;
+  const showContentOverlay =
+    !!selectedOpd && !isInitialLoading && (isRefetchingDetail || filterLoading);
+  const contentOverlayLabel = isRefetchingDetail
+    ? `Memuat data ${selectedOpdLabel || 'OPD'}…`
+    : 'Memfilter data…';
+
   return (
     <div className="space-y-4">
       {/* Toolbar */}
@@ -641,6 +815,37 @@ export default function DetailPage({ tahun }: { tahun: number }) {
                 {busy === 'excel' ? 'Mengunduh Excel…' : 'Unduh Excel'}
               </Button>
             )}
+            {/* v3.6: Kirim Usulan — khusus role unit, per tahun yang dibuka */}
+            {isUnitRole && selectedOpd && detail && (
+              <>
+                {(kirimMulaiDate || kirimSelesaiDate) && (
+                  <span className="hidden text-[11px] text-slate-400 xl:inline">
+                    Masa kirim:{' '}
+                    {kirimMulaiDate ? fmtTanggalId(kirimMulaiDate) : '…'} –{' '}
+                    {kirimSelesaiDate ? fmtTanggalId(kirimSelesaiDate) : '…'}
+                  </span>
+                )}
+                <span title={kirimDisabledReason ?? undefined}>
+                  <Button
+                    size="sm"
+                    className={cn(
+                      !sudahKirim && 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    )}
+                    onClick={() => setKirimConfirmOpen(true)}
+                    disabled={!!kirimDisabledReason || submitUsulan.isPending}
+                  >
+                    {submitUsulan.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : sudahKirim ? (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                    {kirimLabel}
+                  </Button>
+                </span>
+              </>
+            )}
             <span
               className={cn(
                 'text-xs font-medium tabular-nums',
@@ -682,7 +887,31 @@ export default function DetailPage({ tahun }: { tahun: number }) {
               {detail && <span className="ml-1 opacity-70">{jenisCount[j]}</span>}
             </button>
           ))}
-          <div className="relative ml-auto">
+          {(filterLoading || isFetching) && (
+            <span className="flex items-center text-xs text-slate-500" aria-live="polite">
+              <InlineSpinner aria-label="Memuat…" />
+              {filterLoading && !isFetching ? 'Memfilter…' : 'Memuat…'}
+            </span>
+          )}
+          <div className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCollapsedUnits(new Set())}
+              className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200"
+              title="Tampilkan semua baris jabatan (halaman besar bisa lambat)"
+            >
+              Buka semua
+            </button>
+            <button
+              type="button"
+              onClick={() => setCollapsedUnits(new Set(orderedGroups.map((g) => g.unit)))}
+              className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200"
+              title="Tutup semua grup"
+            >
+              Tutup semua
+            </button>
+          </div>
+          <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               value={search}
@@ -694,13 +923,16 @@ export default function DetailPage({ tahun }: { tahun: number }) {
         </div>
       </div>
 
-      {/* Content */}
-      {isLoading && (
-        <div className="space-y-3">
-          <Skeleton className="h-14 w-full" />
-          <Skeleton className="h-64 w-full" />
-        </div>
-      )}
+      {/* Content — dibungkus relative agar overlay loading hanya menutup area ini (toolbar tetap bisa dipakai) */}
+      <div className="relative space-y-4">
+        {/* Buka halaman / muat pertama: overlay layar penuh */}
+        {isInitialLoading && (
+          <LoadingOverlay fullscreen size="xl" label={`Memuat perencanaan tahun ${tahun}…`} />
+        )}
+        {/* Ganti OPD/tahun (refetch) atau filter berubah: overlay di area konten, tabel lama diredupkan */}
+        {showContentOverlay && (
+          <LoadingOverlay size="lg" label={contentOverlayLabel} className="rounded-xl" />
+        )}
 
       {!isLoading && !selectedOpd && (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white py-20 text-center text-sm text-slate-400">
@@ -732,7 +964,7 @@ export default function DetailPage({ tahun }: { tahun: number }) {
         </div>
       )}
 
-      {!isLoading && selectedOpd && detail && visibleRows.length === 0 && (
+      {!isLoading && !filterLoading && !isRefetchingDetail && selectedOpd && detail && visibleRows.length === 0 && (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white py-20 text-center text-sm text-slate-400">
           Tidak ada baris yang cocok dengan filter.
         </div>
@@ -740,7 +972,17 @@ export default function DetailPage({ tahun }: { tahun: number }) {
 
       {detail && visibleRows.length > 0 && (
         <Card className="w-full overflow-hidden">
-          <div className="scroll-thin max-h-[calc(100vh-210px)] overflow-x-auto overflow-y-auto">
+          <div
+            className="scroll-thin max-h-[calc(100vh-210px)] overflow-x-auto overflow-y-auto"
+            onScroll={(e) => {
+              // Virtualisasi: muat 400 baris berikutnya saat scroll mendekati bawah
+              if (!hasMoreRows) return;
+              const el = e.currentTarget;
+              if (el.scrollTop + el.clientHeight >= el.scrollHeight - 600) {
+                setRenderLimit((l) => l + 400);
+              }
+            }}
+          >
             <table className="w-full min-w-[1340px] table-fixed border-separate border-spacing-0 text-xs">
               <colgroup>
                 <col style={{ width: COL.unit }} />
@@ -829,9 +1071,9 @@ export default function DetailPage({ tahun }: { tahun: number }) {
               </thead>
 
               <tbody>
-                {orderedGroups.map((group, groupIndex) => {
-                  const { unit, rows } = group;
-                  const collapsed = collapsedUnits.has(unit);
+                {windowedGroups.map((group, groupIndex) => {
+                  const { unit, rows, visibleRows: groupVisibleRows } = group;
+                  const collapsed = group.collapsed;
                   return [
                     <tr
                       key={`${group.groupKey}__header`}
@@ -855,7 +1097,7 @@ export default function DetailPage({ tahun }: { tahun: number }) {
                         className="sticky left-0 z-15 border-b border-slate-200 bg-slate-100 px-3 py-1.5 font-semibold text-slate-700 select-none"
                       >
                         <div className="flex items-center gap-1.5">
-                          {canReorder && (
+                          {canReorder && !hasMoreRows && (
                             <>
                               <span
                                 draggable
@@ -910,7 +1152,7 @@ export default function DetailPage({ tahun }: { tahun: number }) {
                       <td colSpan={totalCols - 2} className="border-b border-slate-200 bg-slate-100/70" />
                     </tr>,
                     ...(!collapsed
-                      ? rows.map((row) => (
+                      ? groupVisibleRows.map((row) => (
                           <tr
                             key={row.jabatanSatuanId}
                             className={cn(
@@ -953,39 +1195,56 @@ export default function DetailPage({ tahun }: { tahun: number }) {
                   })}
               </tbody>
             </table>
+            {hasMoreRows && (
+              <div className="flex items-center justify-center gap-3 border-t border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-500">
+                <span>
+                  Menampilkan {renderedDataRows.toLocaleString('id-ID')} dari {expandedTotalRows.toLocaleString('id-ID')} baris jabatan terbuka
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRenderLimit((l) => l + 400)}
+                  className="rounded-full bg-white px-3 py-1 font-medium text-slate-600 shadow-sm ring-1 ring-slate-200 transition-colors hover:bg-slate-100"
+                >
+                  Muat lebih banyak
+                </button>
+              </div>
+            )}
           </div>
         </Card>
       )}
 
-      {/* Display hint */}
+      {/* Display hint — teks teknis (petunjuk kolom, rumus, sumber bezetting,
+          Mapping SIASN) hanya ditampilkan untuk admin. Operator tidak melihatnya. */}
       {detail && (
         <div className="space-y-1">
-          <p className="text-[11px] text-slate-400">
-            {isAdmin
-              ? 'Kolom CPNS, PNS, PPPK hanya ditampilkan (dari master / sinkron SimPEG). Kolom ABK dapat diedit (auto-save). Kolom Pensiun & Kebutuhan bisa diisi manual; Prioritas per jabatan.'
-              : 'Kolom ABK, CPNS, PNS, PPPK hanya ditampilkan (dari master / sinkron SimPEG). Kolom yang bisa diisi: Pensiun & Kebutuhan per tahun, serta Prioritas.'}
-          </p>
-          {/* Rumus aktif */}
-          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
-            <span>
-              Rumus kebutuhan:{' '}
-              <code className="rounded bg-slate-100 px-1 py-0.5 text-[10px]">
-                stok/kumulatif: need(t) = max(0, abk − bezetting_total + Σpensiun), cap abk per sel (v2.3)
-              </code>
-            </span>
-            <span>
-              Pensiun:{' '}
-              <code className="rounded bg-slate-100 px-1 py-0.5 text-[10px]">
-                BUP per jabatan, cap bezetting
-              </code>
-            </span>
-            <span className="text-slate-400">
-              Sumber bezetting:{' '}
-              {detail.bezettingSource === 'asn' ? 'SimPEG API' : 'master'}
-              {detail.asnCount > 0 && ` · ${detail.asnCount} terpetakan`}
-              {detail.asnTotal != null && ` / ${detail.asnTotal} total`}
-            </span>
-          </div>
+          {isAdmin && (
+            <>
+              <p className="text-[11px] text-slate-400">
+                {'Kolom CPNS, PNS, PPPK hanya ditampilkan (dari master / sinkron SimPEG). Kolom ABK dapat diedit (auto-save). Kolom Pensiun & Kebutuhan bisa diisi manual; Prioritas per jabatan.'}
+              </p>
+              {/* Rumus aktif */}
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
+                <span>
+                  Rumus kebutuhan:{' '}
+                  <code className="rounded bg-slate-100 px-1 py-0.5 text-[10px]">
+                    stok/kumulatif: need(t) = max(0, abk − bezetting_total + Σpensiun), cap abk per sel (v2.3)
+                  </code>
+                </span>
+                <span>
+                  Pensiun:{' '}
+                  <code className="rounded bg-slate-100 px-1 py-0.5 text-[10px]">
+                    BUP per jabatan, cap bezetting
+                  </code>
+                </span>
+                <span className="text-slate-400">
+                  Sumber bezetting:{' '}
+                  {detail.bezettingSource === 'asn' ? 'SimPEG API' : 'master'}
+                  {detail.asnCount > 0 && ` · ${detail.asnCount} terpetakan`}
+                  {detail.asnTotal != null && ` / ${detail.asnTotal} total`}
+                </span>
+              </div>
+            </>
+          )}
           {/* Banner data belum lengkap */}
           {detail.asnCount === 0 && (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
@@ -993,8 +1252,8 @@ export default function DetailPage({ tahun }: { tahun: number }) {
               halaman SimPEG untuk mengisi data.
             </div>
           )}
-          {/* Banner SIASN coverage */}
-          {detail.siasnCoverage && detail.siasnCoverage.matched < detail.siasnCoverage.siasnTotal && (
+          {/* Banner SIASN coverage — hanya admin */}
+          {isAdmin && detail.siasnCoverage && detail.siasnCoverage.matched < detail.siasnCoverage.siasnTotal && (
             <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-[11px] text-blue-800">
               ℹ Mapping SIASN: {detail.siasnCoverage.matched}/{detail.siasnCoverage.siasnTotal} referensi
               ter-mapping{detail.siasnCoverage.unmapped > 0 ? ` (${detail.siasnCoverage.unmapped} belum terpetakan — cek halaman SimPEG → Mapping SIASN)` : ''}
@@ -1007,6 +1266,7 @@ export default function DetailPage({ tahun }: { tahun: number }) {
           )}
         </div>
       )}
+      </div>
 
       {/* v2.3: per-jabatan edit panel (lazy) */}
       {editingPanel && detail && (
@@ -1064,6 +1324,61 @@ export default function DetailPage({ tahun }: { tahun: number }) {
             </div>
           </div>
         )}
+      </Modal>
+      {/* v3.6: Konfirmasi kirim usulan (role unit) */}
+      <Modal
+        open={kirimConfirmOpen}
+        onOpenChange={(o) => !o && setKirimConfirmOpen(false)}
+        title={`Kirim Usulan Tahun ${tahun}`}
+        description={detail?.opd.label ? `OPD: ${detail.opd.label}` : undefined}
+      >
+        <div className="space-y-3">
+          <p className="text-sm text-slate-600">
+            {submissionStatus === 'revisi'
+              ? 'Kirim ulang usulan ini ke unit induk untuk diverifikasi kembali.'
+              : 'Kirim usulan perencanaan tahun ini ke unit induk untuk diverifikasi.'}{' '}
+            Setelah dikirim, data tahun ini tidak dapat diubah sampai dikembalikan (revisi).
+          </p>
+          {dirtyCount > 0 && (
+            <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800">
+              ℹ {dirtyCount} perubahan yang belum disimpan akan ikut terkirim.
+            </div>
+          )}
+          {submissionStatus === 'revisi' && detail?.submission?.catatan && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              <span className="font-medium">Catatan revisi:</span> {detail.submission.catatan}
+            </div>
+          )}
+          {(kirimMulaiDate || kirimSelesaiDate) && (
+            <p className="text-xs text-slate-500">
+              Masa kirim: {kirimMulaiDate ? fmtTanggalId(kirimMulaiDate) : '…'} –{' '}
+              {kirimSelesaiDate ? fmtTanggalId(kirimSelesaiDate) : '…'}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setKirimConfirmOpen(false)}
+              disabled={submitUsulan.isPending}
+            >
+              Batal
+            </Button>
+            <Button
+              size="sm"
+              className="bg-emerald-600 text-white hover:bg-emerald-700"
+              onClick={handleKirimUsulan}
+              disabled={submitUsulan.isPending}
+            >
+              {submitUsulan.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              {submitUsulan.isPending ? 'Mengirim…' : kirimLabel}
+            </Button>
+          </div>
+        </div>
       </Modal>
       {/* v2.9: Slot ASN Detail modal (lazy, hanya mount saat dibuka) */}
       {slotModalJsId && (

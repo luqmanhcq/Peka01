@@ -24,6 +24,7 @@ import { UnitTree } from './entities/unit-tree.entity';
 import { OrganigramNode } from './entities/organigram-node.entity';
 import { SimpegModule } from './modules/simpeg/simpeg.module';
 import { ProfilModule } from './modules/profil/profil.module';
+import { UsulanModule } from './modules/usulan/usulan.module';
 
 @Module({
   imports: [
@@ -33,7 +34,7 @@ import { ProfilModule } from './modules/profil/profil.module';
       host: process.env.DB_HOST || '127.0.0.1',
       port: 5432,
       username: process.env.DB_USER || 'postgres',
-      password: process.env.DB_PASSWORD || 'Bismillah29',
+      password: process.env.DB_PASSWORD, // wajib dari .env; fail-fast di main.ts
       database: process.env.DB_NAME || 'sipeka',
       entities: [Opd, Unit, Jabatan, JabatanSatuan, Asn, SimpegToken, User, JabatanSiasn, JabatanMapping, AuditLog, UnitTree, OrganigramNode],
       synchronize: false,
@@ -44,7 +45,8 @@ import { ProfilModule } from './modules/profil/profil.module';
     UserModule,
     SimpegModule,
     PlanningModule,
-    ProfilModule
+    ProfilModule,
+    UsulanModule
   ],
   controllers: [AppController],
   providers: [

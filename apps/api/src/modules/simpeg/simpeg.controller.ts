@@ -3,6 +3,10 @@ import { SimpegService } from './simpeg.service';
 import { SimegMapService } from './simeg-map.service';
 import { JwtAuthGuard } from '../../common/jwt-auth.guard';
 import { Roles } from '../../common/decorators';
+import {
+  AssignJabatanDto, UploadNipsDto, CreateJabatanMapDto, UpdateJabatanMapDto,
+  DeleteJabatanMapDto, EnrichDto, CreateMapDto, UpdateMapDto,
+} from './dto/simpeg.dto';
 
 @Controller('simpeg')
 export class SimpegController {
@@ -30,7 +34,7 @@ export class SimpegController {
   @Patch('asn/:nip/jabatan')
   @UseGuards(JwtAuthGuard)
   @Roles('admin')
-  assignJabatan(@Param('nip') nip: string, @Body() body: { jabatanSatuanId: string }, @Req() req: any) {
+  assignJabatan(@Param('nip') nip: string, @Body() body: AssignJabatanDto, @Req() req: any) {
     return this.ss.assignJabatan(nip, body.jabatanSatuanId, req.user?.id);
   }
 
@@ -44,7 +48,7 @@ export class SimpegController {
   @Post('upload')
   @UseGuards(JwtAuthGuard)
   @Roles('admin')
-  uploadNips(@Body() body: { nips: string[] }, @Req() req: any) {
+  uploadNips(@Body() body: UploadNipsDto, @Req() req: any) {
     return this.ss.enqueueNips(body.nips, req.user?.id);
   }
 
@@ -59,21 +63,21 @@ export class SimpegController {
   @Post('jabatan-map')
   @UseGuards(JwtAuthGuard)
   @Roles('admin')
-  createJabatanMap(@Body() body: { jabatan_id: string; siasn_id: string; confidence?: number }, @Req() req: any) {
+  createJabatanMap(@Body() body: CreateJabatanMapDto, @Req() req: any) {
     return this.ss.createJabatanMap({ ...body, userId: req.user?.id });
   }
 
   @Patch('jabatan-map/:id')
   @UseGuards(JwtAuthGuard)
   @Roles('admin')
-  updateJabatanMap(@Param('id') id: string, @Body() body: { confidence?: number; metode?: string }, @Req() req: any) {
+  updateJabatanMap(@Param('id') id: string, @Body() body: UpdateJabatanMapDto, @Req() req: any) {
     return this.ss.updateJabatanMap(id, { ...body, userId: req.user?.id });
   }
 
   @Post('jabatan-map/delete')
   @UseGuards(JwtAuthGuard)
   @Roles('admin')
-  deleteJabatanMap(@Body() body: { id: string }, @Req() req: any) {
+  deleteJabatanMap(@Body() body: DeleteJabatanMapDto, @Req() req: any) {
     return this.ss.deleteJabatanMap(body.id, req.user?.id);
   }
 
@@ -81,6 +85,12 @@ export class SimpegController {
   @UseGuards(JwtAuthGuard)
   coverage() {
     return this.ss.coverage();
+  }
+
+  @Get('mapping-health')
+  @UseGuards(JwtAuthGuard)
+  mappingHealth() {
+    return this.ss.mappingHealth();
   }
 
   @Post('import-ref')
@@ -110,11 +120,7 @@ export class SimpegController {
   @Post('enrich')
   @UseGuards(JwtAuthGuard)
   @Roles('admin')
-  enrich(@Body() body: {
-    scope: 'nip' | 'opd' | 'all' | 'unit-unresolved' | 'jab-unit-missing';
-    nips?: string[];
-    opdId?: string;
-  }, @Req() req: any) {
+  enrich(@Body() body: EnrichDto, @Req() req: any) {
     return this.ss.enrich({ ...body, userId: req.user?.id });
   }
 
@@ -215,7 +221,7 @@ export class SimpegController {
   @UseGuards(JwtAuthGuard)
   @Roles('admin')
   createMap(
-    @Body() body: { kind: 'jabatan' | 'unor' | 'unorinduk'; simeg_id: string; sipeka_id: string; nama?: string },
+    @Body() body: CreateMapDto,
   ) {
     return this.sms.createMap(body);
   }
@@ -226,7 +232,7 @@ export class SimpegController {
   @Roles('admin')
   updateMap(
     @Param('id') id: string,
-    @Body() body: { sipeka_id?: string; nama?: string; review?: boolean },
+    @Body() body: UpdateMapDto,
   ) {
     return this.sms.updateMap(id, body);
   }

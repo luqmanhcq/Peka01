@@ -2,6 +2,12 @@ import { Controller, Delete, Get, Post, Patch, Body, Param, Query, UseGuards, Re
 import { PlanningService } from './planning.service';
 import { JwtAuthGuard, RolesGuard } from '../../common/jwt-auth.guard';
 import { Roles } from '../../common/decorators';
+import { resolveScopedOpd, assertOpdAccess } from '../../common/scope';
+import {
+  CreateYearDto, UpdateJadwalDto, SaveGroupOrderDto, ResetGroupOrderDto,
+  SaveCellsDto, LockOpdDto, SaveAbkDto, SaveAbkBulkDto, SnapshotRebuildDto,
+  SetManualDto, UnassignManualDto, AssignBulkDto, CreateSlotDto,
+} from './dto/planning.dto';
 
 @Controller('planning')
 export class PlanningController {
@@ -10,7 +16,9 @@ export class PlanningController {
   @Get('opds')
   @UseGuards(JwtAuthGuard)
   listOpd(@Req() req: any) {
-    return this.ps.listOpd(req.user.role === 'operator' ? req.user.opdIds : undefined);
+    // Semua role scoped (operator + unit) hanya melihat OPD-nya; tanpa OPD → [].
+    const scoped = ['operator', 'upt_kesehatan', 'operator_pendidikan'].includes(req.user.role);
+    return this.ps.listOpd(scoped ? (req.user.opdIds || []) : undefined);
   }
 
   @Get('jabatan-master')
@@ -23,15 +31,18 @@ export class PlanningController {
   @Get('years')
   @UseGuards(JwtAuthGuard)
   years(@Req() req: any) {
+    // operator, upt_kesehatan, operator_pendidikan semua punya opdIds
+    const isUnitRole = ['operator', 'upt_kesehatan', 'operator_pendidikan'].includes(req.user.role);
     return this.ps.listYears(
-      req.user.role === 'operator' ? req.user.opdIds?.[0] : undefined
+      isUnitRole ? req.user.opdIds?.[0] : undefined,
+      req.user
     );
   }
 
   @Post('years')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  createYear(@Body() body: { tahun: number }, @Req() req: any) {
+  createYear(@Body() body: CreateYearDto, @Req() req: any) {
     return this.ps.createYear(body.tahun, req.user.id);
   }
 
@@ -39,14 +50,14 @@ export class PlanningController {
   @Get('group-order')
   @UseGuards(JwtAuthGuard)
   listGroupOrder(@Req() req: any, @Query('opd') opdId?: string) {
-    return this.ps.listGroupOrder(opdId || req.user.opdIds?.[0]);
+    return this.ps.listGroupOrder(resolveScopedOpd(req.user, opdId) || req.user.opdIds?.[0]);
   }
 
   @Patch('group-order')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
   saveGroupOrder(
-    @Body() body: { opdId?: string; orderedGroupKeys?: string[] },
+    @Body() body: SaveGroupOrderDto,
     @Req() req: any
   ) {
     return this.ps.saveGroupOrder(
@@ -59,7 +70,7 @@ export class PlanningController {
   @Post('group-order/reset')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  resetGroupOrder(@Body() body: { opdId?: string }, @Req() req: any) {
+  resetGroupOrder(@Body() body: ResetGroupOrderDto, @Req() req: any) {
     return this.ps.resetGroupOrder(body?.opdId || req.user.opdIds?.[0], req.user.id);
   }
 
@@ -74,44 +85,61 @@ export class PlanningController {
     @Req() req: any
   ) {
     const opd = opdIds || req.user.opdIds?.[0];
-    return this.ps.getDetail(tahun, opd, req.user.id, req.user.role, parseInt(page) || 0, parseInt(limit) || 0);
+    return this.ps.getDetail(tahun, opd, req.user, parseInt(page) || 0, parseInt(limit) || 0);
   }
 
   @Get(':tahun/detail')
   @UseGuards(JwtAuthGuard)
   detail(
     @Param('tahun', ParseIntPipe) tahun: number,
+    @Req() req: any,
     @Query('opd') opd: string,
     @Query('page') page: string,
     @Query('limit') limit: string,
-    @Req() req: any
+    @Query('scopeType') scopeType?: 'unit' | 'kecamatan',
+    @Query('scopeKey') scopeKey?: string,
   ) {
     const opdId = opd || req.user.opdIds?.[0];
-    return this.ps.getDetail(tahun, opdId, req.user.id, req.user.role, parseInt(page) || 0, parseInt(limit) || 0);
+    return this.ps.getDetail(tahun, opdId, req.user, parseInt(page) || 0, parseInt(limit) || 0, { scopeType, scopeKey });
+  }
+
+  // Progress tracking endpoints for large OPD loading
+  @Get(':tahun/detail/progress/:jobId')
+  @UseGuards(JwtAuthGuard)
+  getProgress(@Param('jobId') jobId: string) {
+    // Access progress tracker from service
+    return (this.ps as any).progressTracker?.get(jobId) || { progress: 0, stage: 'unknown' };
+  }
+
+  @Get(':tahun/detail/is-large/:opdId')
+  @UseGuards(JwtAuthGuard)
+  async checkLargeOpd(@Req() req: any, @Param('tahun', ParseIntPipe) tahun: number, @Param('opdId') opdId: string) {
+    assertOpdAccess(req.user, opdId);
+    return { isLarge: await this.ps.isLargeOpd(opdId) };
   }
 
   @Patch(':tahun/cells')
   @UseGuards(JwtAuthGuard)
   saveCells(
     @Param('tahun', ParseIntPipe) tahun: number,
-    @Body() body: { opdId: string; items: any[] },
+    @Body() body: SaveCellsDto,
     @Req() req: any
   ) {
     const opdId = body.opdId || req.user.opdIds?.[0];
-    return this.ps.saveCells(tahun, opdId, body.items, req.user.id, req.user.role);
+    return this.ps.saveCells(tahun, opdId, body.items, req.user);
   }
 
   @Post(':tahun/lock')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  lock(@Param('tahun', ParseIntPipe) tahun: number, @Body() body: { opdId: string }, @Req() req: any) {
+  lock(@Param('tahun', ParseIntPipe) tahun: number, @Body() body: LockOpdDto, @Req() req: any) {
     return this.ps.lockOpd(tahun, body.opdId, req.user.id);
   }
 
   @Post(':tahun/unlock')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  unlock(@Param('tahun', ParseIntPipe) tahun: number, @Body() body: { opdId: string }, @Req() req: any) {
+  unlock(@Param('tahun', ParseIntPipe) tahun: number, @Body() body: LockOpdDto, @Req() req: any) {
     return this.ps.unlockOpd(tahun, body.opdId, req.user.id);
   }
 
@@ -122,11 +150,22 @@ export class PlanningController {
     return this.ps.finalize(tahun, '');
   }
 
+  // v3.6: Atur jadwal edit/kirim per tahun perencanaan (admin)
+  @Patch(':tahun/jadwal')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin')
+  updateJadwal(
+    @Param('tahun', ParseIntPipe) tahun: number,
+    @Body() body: UpdateJadwalDto
+  ) {
+    return this.ps.updateJadwal(tahun, body);
+  }
+
   // Edit ABK — admin-only, master per jabatan_satuan
   @Patch('abk')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  saveAbk(@Body() body: { jabatanSatuanId: string; abk: number }) {
+  saveAbk(@Body() body: SaveAbkDto) {
     return this.ps.saveAbk(body.jabatanSatuanId, body.abk);
   }
 
@@ -134,7 +173,7 @@ export class PlanningController {
   @Patch('abk/bulk')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  saveAbkBulk(@Body() body: { items: { jabatanSatuanId: string; abk: number }[] }) {
+  saveAbkBulk(@Body() body: SaveAbkBulkDto) {
     return this.ps.saveAbkBulk(body.items || []);
   }
 
@@ -142,13 +181,14 @@ export class PlanningController {
   @Post(':tahun/snapshot-rebuild')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  snapshotRebuild(@Param('tahun', ParseIntPipe) tahun: number, @Body() body: { opdId?: string }) {
+  snapshotRebuild(@Param('tahun', ParseIntPipe) tahun: number, @Body() body: SnapshotRebuildDto) {
     return this.ps.rebuildSnapshot(tahun, body?.opdId);
   }
 
   // --- Mapping Manual (v2.8) ---
   @Get('mapping/summary')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin')
   mappingSummary() {
     return this.ps.mappingSummary();
   }
@@ -156,16 +196,17 @@ export class PlanningController {
   @Get('mapping/candidates/:nip')
   @UseGuards(JwtAuthGuard)
   mappingCandidates(
+    @Req() req: any,
     @Param('nip') nip: string,
     @Query('limit') limit?: string,
   ) {
-    return this.ps.getCandidatesForAsn(nip, limit ? parseInt(limit) : 10);
+    return this.ps.getCandidatesForAsn(nip, limit ? parseInt(limit) : 10, req.user);
   }
 
   @Get('mapping/linked')
   @UseGuards(JwtAuthGuard)
   listMappingLinked(@Req() req: any, @Query('opd') opdId?: string) {
-    return this.ps.listMappingLinked(opdId || req.user.opdIds?.[0]);
+    return this.ps.listMappingLinked(opdId, req.user);
   }
 
   // v3.0: opsi slot ringan untuk dropdown (ganti unduhan full detail)
@@ -177,7 +218,7 @@ export class PlanningController {
     @Query('q') q?: string,
     @Query('limit') limit?: string,
   ) {
-    return this.ps.getSlotOptions(opdId || req.user.opdIds?.[0], q, Math.min(parseInt(limit) || 50, 200));
+    return this.ps.getSlotOptions(opdId || req.user.opdIds?.[0], q, Math.min(parseInt(limit) || 50, 200), req.user);
   }
 
   @Get('mapping/manual')
@@ -188,13 +229,9 @@ export class PlanningController {
     @Query('includeAuto') includeAuto?: string,
     @Query('unit') unitFilter?: string,
   ) {
-    // 'all' → semua OPD; selain itu pakai opdId atau opd user pertama
-    const resolvedOpd = opdId && opdId !== 'all' ? opdId : undefined;
+    // Scope ditegakkan di service: admin boleh 'all', operator hanya OPD-nya, role unit 403.
     const uf: 'all' | 'unmapped' = unitFilter === 'unmapped' ? 'unmapped' : 'all';
-    if (opdId === 'all') {
-      return this.ps.listMappingManual('all', includeAuto === 'true', uf);
-    }
-    return this.ps.listMappingManual(resolvedOpd || req.user.opdIds?.[0], includeAuto === 'true', uf);
+    return this.ps.listMappingManual(opdId, includeAuto === 'true', uf, req.user);
   }
 
   @Patch('mapping/manual/:asnNip/:jabatanSatuanId')
@@ -203,7 +240,7 @@ export class PlanningController {
   setJabatanSatuanManual(
     @Param('asnNip') asnNip: string,
     @Param('jabatanSatuanId') jabatanSatuanId: string,
-    @Body() body: { confirmOverAbk?: boolean },
+    @Body() body: SetManualDto,
     @Req() req: any,
   ) {
     return this.ps.setJabatanSatuanManual(asnNip, jabatanSatuanId, req.user.id, body?.confirmOverAbk === true);
@@ -213,7 +250,7 @@ export class PlanningController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
   unassignManual(
-    @Body() body: { nip: string },
+    @Body() body: UnassignManualDto,
     @Req() req: any,
   ) {
     return this.ps.unassignManual(body?.nip, req.user.id);
@@ -222,7 +259,7 @@ export class PlanningController {
   @Post('mapping/assign-bulk')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
-  assignBulk(@Body() body: { items: { nip: string; jabatanSatuanId: string }[]; confirmOverAbk?: boolean }, @Req() req: any) {
+  assignBulk(@Body() body: AssignBulkDto, @Req() req: any) {
     return this.ps.assignBulk(body.items || [], req.user?.id, body.confirmOverAbk === true);
   }
 
@@ -232,11 +269,7 @@ export class PlanningController {
   @Roles('admin')
   createSlot(
     @Param('tahun', ParseIntPipe) tahun: number,
-    @Body() body: {
-      opdId: string; unitId: string; jabatanId: string;
-      abk: number; pensiun?: number[]; kebutuhan?: number[];
-      prioritas?: number | null;
-    },
+    @Body() body: CreateSlotDto,
     @Req() req: any,
   ) {
     return this.ps.createJabatanSatuan(tahun, body, req.user.id);
@@ -258,7 +291,6 @@ export class PlanningController {
     @Param('jabatanSatuanId') jabatanSatuanId: string,
     @Req() req: any,
   ) {
-    const opdIds = req.user.role === 'operator' ? req.user.opdIds : undefined;
-    return this.ps.getSlotAsn(jabatanSatuanId, opdIds);
+    return this.ps.getSlotAsn(jabatanSatuanId, req.user);
   }
 }

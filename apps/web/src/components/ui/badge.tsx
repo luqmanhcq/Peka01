@@ -36,5 +36,9 @@ export function JenisBadge({ jenis }: { jenis: PlanningRow['jenis'] }) {
 }
 
 export function RoleBadge({ role }: { role: Role }) {
-  return role === 'admin' ? <Badge variant="primary">Admin</Badge> : <Badge variant="amber">Operator</Badge>;
+  if (role === 'admin') return <Badge variant="primary">Admin</Badge>;
+  if (role === 'operator') return <Badge variant="amber">Operator</Badge>;
+  if (role === 'upt_kesehatan') return <Badge variant="green">UPT Kesehatan</Badge>;
+  if (role === 'operator_pendidikan') return <Badge variant="primary">Op. Pendidikan</Badge>;
+  return <Badge variant="slate">{role}</Badge>;
 }

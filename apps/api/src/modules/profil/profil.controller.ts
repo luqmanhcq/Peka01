@@ -22,6 +22,8 @@ import { ProfilDaerahService } from './profil.service';
 import { LaporanService } from './laporan.service';
 import { JwtAuthGuard, RolesGuard } from '../../common/jwt-auth.guard';
 import { Roles } from '../../common/decorators';
+import { isUnitRole } from '../../common/scope';
+import { SaveProfilDto, UpdateDocStatusDto } from './dto/profil.dto';
 
 @Controller('profil')
 export class ProfilController {
@@ -38,15 +40,22 @@ export class ProfilController {
     return this.ps.getProfil(tahun);
   }
 
+  @Get('daerah/:tahun/planning-summary')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin')
+  getPlanningSummary(@Param('tahun', ParseIntPipe) tahun: number) {
+    return this.ps.getPlanningSummary(tahun);
+  }
+
   @Put('daerah/:tahun')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin')
   saveProfil(
     @Param('tahun', ParseIntPipe) tahun: number,
-    @Body() payload: Record<string, any>,
+    @Body() payload: SaveProfilDto,
     @Req() req: any
   ) {
-    return this.ps.saveProfil(tahun, payload, req.user.id);
+    return this.ps.saveProfil(tahun, payload as Record<string, any>, req.user.id);
   }
 
   // ------------------------------------------------------------------
@@ -56,6 +65,10 @@ export class ProfilController {
   @Get('rekap/:tahun')
   @UseGuards(JwtAuthGuard)
   rekap(@Param('tahun', ParseIntPipe) tahun: number, @Query('opd') opdId: string, @Req() req: any) {
+    // Rekap hanya admin & operator OPD (UI role unit tidak punya akses rekap).
+    if (isUnitRole(req.user)) {
+      throw new ForbiddenException('Rekap hanya untuk admin/operator OPD');
+    }
     if (req.user.role === 'operator') {
       // operator hanya bisa lihat OPD sendiri; abaikan query param
       const own = req.user.opdIds?.[0];
@@ -77,7 +90,10 @@ export class ProfilController {
     @Req() req: any,
     @Res() res: any,
   ) {
-    // Admin: semua OPD (atau OPD yang dipilih). Operator: OPD-nya saja.
+    // Admin: semua OPD (atau OPD yang dipilih). Operator: OPD-nya saja. Role unit: ditolak.
+    if (isUnitRole(req.user)) {
+      throw new ForbiddenException('Laporan hanya untuk admin/operator OPD');
+    }
     const isAdmin = req.user.role === 'admin';
     const opdIds = isAdmin
       ? opdId
@@ -122,6 +138,9 @@ export class ProfilController {
     if (req.user.role === 'admin') {
       throw new ForbiddenException('Laporan PDF hanya untuk operator');
     }
+    if (isUnitRole(req.user)) {
+      throw new ForbiddenException('Laporan hanya untuk admin/operator OPD');
+    }
     const isAdmin = false;
     const opdIds = [req.user.opdIds?.[0]].filter(Boolean);
     if (!isAdmin && (!opdIds || !opdIds.length)) {
@@ -151,7 +170,11 @@ export class ProfilController {
   @Get('dokumen/:tahun')
   @UseGuards(JwtAuthGuard)
   listDocs(@Param('tahun', ParseIntPipe) tahun: number, @Query('opd') opdId: string, @Req() req: any) {
-    const opd = opdId || (req.user.role === 'operator' ? req.user.opdIds?.[0] : undefined);
+    if (isUnitRole(req.user)) {
+      throw new ForbiddenException('Dokumen hanya untuk admin/operator OPD');
+    }
+    // Operator selalu dibatasi OPD-nya sendiri, param ?opd= lain diabaikan/ditolak via own.
+    const opd = req.user.role === 'operator' ? req.user.opdIds?.[0] : opdId || undefined;
     return this.ps.listDocs(tahun, opd);
   }
 
@@ -174,7 +197,8 @@ export class ProfilController {
     @UploadedFile() file: any,
     @Req() req: any
   ) {
-    const opd = opdId || req.user.opdIds?.[0];
+    // Operator hanya boleh upload untuk OPD-nya sendiri (abaikan ?opd= lain).
+    const opd = req.user.role === 'operator' ? req.user.opdIds?.[0] : opdId || req.user.opdIds?.[0];
     if (!opd) throw new BadRequestException('OPD wajib');
     return this.ps.uploadDoc(tahun, opd, {
       buffer: file.buffer,
@@ -192,8 +216,11 @@ export class ProfilController {
     @Res() res: any,
     @Req() req: any
   ) {
+    if (isUnitRole(req.user)) {
+      throw new ForbiddenException('Dokumen hanya untuk admin/operator OPD');
+    }
     if (req.user.role === 'operator' && !req.user.opdIds?.includes(opdId)) {
-      throw new BadRequestException('OPD tidak diizinkan');
+      throw new ForbiddenException('OPD tidak diizinkan');
     }
     const doc = await this.ps.getLatestDoc(tahun, opdId);
     if (!doc) throw new BadRequestException('Belum ada dokumen');
@@ -210,7 +237,7 @@ export class ProfilController {
   updateDocStatus(
     @Param('tahun', ParseIntPipe) _tahun: number,
     @Param('id') id: string,
-    @Body() body: { status: string },
+    @Body() body: UpdateDocStatusDto,
     @Req() _req: any
   ) {
     return this.ps.updateDocStatus(id, body.status, _req.user.id);

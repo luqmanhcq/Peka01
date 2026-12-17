@@ -7,7 +7,8 @@ export type Route =
   | { page: 'users' }
   | { page: 'profil'; tahun: number }
   | { page: 'rekap'; tahun: number }
-  | { page: 'dokumen'; tahun: number };
+  | { page: 'dokumen'; tahun: number }
+  | { page: 'usulan'; mode?: 'mine' | 'verify'; tahun?: number };
 
 export function parseHash(hash: string): Route {
   const h = hash.replace(/^#/, '');
@@ -24,6 +25,12 @@ export function parseHash(hash: string): Route {
   if (md) return { page: 'dokumen', tahun: parseInt(md[1] || String(new Date().getFullYear() + 1)) };
   if (h === '/mapping') return { page: 'mapping' };
   if (h === '/users') return { page: 'users' };
+  // v3.5: usulan routes
+  const mu = h.match(/^\/usulan(?:\/(\d+))?(?:\?(.*))?$/);
+  if (mu) {
+    const mode = new URLSearchParams(mu[2] || '').get('mode') as 'mine' | 'verify' | null;
+    return { page: 'usulan', mode: mode || undefined, tahun: mu[1] ? parseInt(mu[1]) : undefined };
+  }
   return { page: 'dashboard' };
 }
 

@@ -119,7 +119,7 @@ export class SimpegService implements OnModuleInit {
    *   TIDAK ADA fuzzy fallback — gap mapping = explicit report, bukan silent inflation.
    * Auto-seed simeg_map dikumpulkan & di-flush 1x per batch (flushSeedQueue).
    */
-  private async resolveJsIdV2(du: any): Promise<{ jsId: string | null; note: string; audit: {
+  private async resolveJsIdV2(du: any): Promise<{ jsId: string | null; note: string; unitId: string | null; opdId: string | null; audit: {
     simegJabatanId: string | null; simegUnorId: string | null; simegUnorindukId: string | null;
   } }> {
     const q = (sql: string, p: any[] = []) => this.asnRepo.manager.query(sql, p);
@@ -152,38 +152,44 @@ export class SimpegService implements OnModuleInit {
     }
     // v2.7: fallback utk root UNORINDUK — coba UNOR (unit) → parent-unit → unorinduk(opd)
     if (!opdId && unorId) {
-      // 1. Coba parent-unit (existing)
+      // 1. Coba parent-unit. Target lama bisa berupa unit ATAU opd —
+      //    selalu turunkan opd_id aslinya, jangan pakai sipeka_id mentah sbg opd.
       const fallback: any[] = await q(
-        `SELECT pm.sipeka_id FROM simeg_map pm
-         WHERE pm.kind='parent-unit' AND pm.simeg_id = $1
+        `SELECT coalesce(u.opd_id, pm.sipeka_id) AS opd_id
+         FROM simeg_map pm
+         LEFT JOIN unit u ON u.id = pm.sipeka_id
+         WHERE pm.kind='parent-unit' AND lower(pm.simeg_id) = lower($1)
          LIMIT 1`,
         [unorId]
       );
       // 2. Coba unorinduk langsung untuk unorId (bukan unorIndukId) - utk BKPSDM dll
       if (!fallback.length) {
         const unorindukMap: any[] = await q(
-          `SELECT sipeka_id FROM simeg_map WHERE kind='unorinduk' AND simeg_id=$1 LIMIT 1`,
+          `SELECT sipeka_id AS opd_id FROM simeg_map WHERE kind='unorinduk' AND lower(simeg_id)=lower($1) LIMIT 1`,
           [unorId]
         );
         if (unorindukMap.length) fallback.push(unorindukMap[0]);
       }
       if (fallback.length) {
-        // parent-unit sipeka_id = opd_id
-        opdId = fallback[0].sipeka_id;
+        opdId = fallback[0].opd_id;
       }
     }
     if (!opdId) {
-      return { jsId: null, note: 'unit-unresolved', audit };
+      return { jsId: null, note: 'unit-unresolved', unitId: null, opdId: null, audit };
     }
 
     // ---- Lapis 1b: resolve Unit via cache (O(1)) ----
     let unitId: string | null = null;
     if (unorId) unitId = this.cache.unitBySimegId(unorId) || null;
     // Fallback: via parent-unit (untuk UNOR sub yang tak punya mapping UNOR langsung)
+    // Hanya pakai bila target benar-benar unit di OPD yang sama —
+    // parent-unit historis berisi unit pertama OPD secara arbitrer.
     if (!unitId && unorId) {
       const pu: any[] = await q(
-        `SELECT sipeka_id FROM simeg_map WHERE kind='parent-unit' AND simeg_id=$1 LIMIT 1`,
-        [unorId]
+        `SELECT pm.sipeka_id FROM simeg_map pm
+         JOIN unit u ON u.id = pm.sipeka_id AND u.opd_id = $2
+         WHERE pm.kind='parent-unit' AND lower(pm.simeg_id)=lower($1) LIMIT 1`,
+        [unorId, opdId]
       );
       if (pu.length) unitId = pu[0].sipeka_id;
     }
@@ -194,13 +200,27 @@ export class SimpegService implements OnModuleInit {
         this.seedQueue.push({ kind: 'unor', simegId: unorId, sipekaId: unitId, nama: du.unornama });
       }
     }
-    // Lapis 2: fuzzy nama unit Sipeka (dengan opd_id konteks) — hanya DB
+    // Lapis 2: nama ternormalisasi via tabel alias (unit_alias) — DB exact,
+    // fallback aman bila tabel belum ada. Fuzzy substring DIHAPUS karena
+    // memilih unit pertama yang mengandung nama (mis. DINAS PENDIDIKAN).
+    if (!unitId && du.unornama) {
+      try {
+        const al: any[] = await q(
+          `SELECT ua.unit_id FROM unit_alias ua
+           JOIN unit u ON u.id = ua.unit_id AND u.opd_id = $1
+           WHERE ua.alias_norm = upper(regexp_replace(trim($2),'\\s+',' ','g'))
+           LIMIT 1`,
+          [opdId, du.unornama]
+        );
+        if (al.length) unitId = al[0].unit_id;
+      } catch { /* unit_alias belum ada — abaikan */ }
+    }
     if (!unitId && du.unornama) {
       const u: any[] = await q(
         `SELECT u.id FROM unit u
-         WHERE u.opd_id = $1 AND upper(u.nama) LIKE upper($2)
+         WHERE u.opd_id = $1 AND upper(trim(u.nama)) = upper(trim($2))
          ORDER BY length(u.nama) LIMIT 1`,
-        [opdId, `%${du.unornama}%`]
+        [opdId, du.unornama]
       );
       if (u.length) unitId = u[0].id;
     }
@@ -209,7 +229,7 @@ export class SimpegService implements OnModuleInit {
     // ---- Lapis 1c: resolve Jabatan via cache (O(1)) ----
     let jabatanId: string | null = null;
     if (simegJabId) jabatanId = this.cache.jabatanBySimegId(simegJabId) || null;
-    // Fallback nama + jenis
+    // Fallback nama + jenis (normalisasi: strip "JF " prefix)
     if (!jabatanId && du.jabatannama) {
       const sipekaJenis =
         jenisJab.includes('FUNGSIONAL_UMUM') ? 'Pelaksana'
@@ -217,9 +237,10 @@ export class SimpegService implements OnModuleInit {
         : jenisJab.includes('STRUKTURAL') ? 'Struktural'
         : null;
       if (sipekaJenis) {
+        const normJab = du.jabatannama.toUpperCase().replace(/^JF\s+/i, '');
         const j: any[] = await q(
-          `SELECT id FROM jabatan WHERE upper(nama) = upper($1) AND jenis = $2 LIMIT 1`,
-          [du.jabatannama, sipekaJenis]
+          `SELECT id FROM jabatan WHERE upper(regexp_replace(nama,'^JF\\s+','','i')) = $1 AND jenis = $2 LIMIT 1`,
+          [normJab, sipekaJenis]
         );
         if (j.length) {
           jabatanId = j[0].id;
@@ -231,7 +252,7 @@ export class SimpegService implements OnModuleInit {
     }
 
     // ---- Lapis 1d: pilih jabatan_satuan (opd + unit + jabatan) via cache + DB fallback ----
-    this.ensureJsCache();
+    await this.ensureJsCache();
     let jsId: string | null = null;
     if (jabatanId) {
       // 1. Exact match: opd_id + unit_id + jabatan_id (cache O(1))
@@ -256,7 +277,7 @@ export class SimpegService implements OnModuleInit {
       }
     }
     if (jsId) {
-      return { jsId, note: 'id-map', audit };
+      return { jsId, note: 'id-map', unitId, opdId, audit };
     }
 
     // ---- Fallback ketat: exact jabatan name match (no fuzzy/partial) ----
@@ -264,23 +285,25 @@ export class SimpegService implements OnModuleInit {
       const strict: any[] = await q(
         `SELECT js.id FROM jabatan_satuan js
          JOIN jabatan j ON j.id = js.jabatan_id
-         WHERE js.opd_id = $1 AND upper(j.nama) = upper($2)
-         AND (js.unit_id IS NULL OR js.unit_id = $3)
+         WHERE js.opd_id = $1
+           AND upper(regexp_replace(j.nama,'^JF\\s+','','i')) = upper(regexp_replace($2,'^JF\\s+','','i'))
+           AND (js.unit_id IS NULL OR js.unit_id = $3)
          LIMIT 1`,
         [opdId, du.jabatannama, unitId || '00000000-0000-0000-0000-000000000000']
       );
-      if (strict.length) return { jsId: strict[0].id, note: 'exact-name-fallback', audit };
+      if (strict.length) return { jsId: strict[0].id, note: 'exact-name-fallback', unitId, opdId, audit };
     }
-    return { jsId: null, note: 'no-exact-match', audit };
+    return { jsId: null, note: 'no-exact-match', unitId, opdId, audit };
   }
 
   /** v2.7: Pre-load cache jabatan_satuan (O(1) resolve di Lapis 1d).
    *  HANYA byOpdUnitJab (opd_id + unit_id + jabatan_id) -- byOpdJab & byJab DIHAPUS
    *  karena menyebabkan cross-contamination (ASN unit berbeda ter-map ke js yang sama).
    */
-  private ensureJsCache() {
-    if (this.jsCache && Date.now() - this.jsCache.loadedAt < SimpegService.JS_CACHE_TTL) return;
-    void (async () => {
+  private ensureJsCache(): Promise<void> {
+    if (this.jsCache && Date.now() - this.jsCache.loadedAt < SimpegService.JS_CACHE_TTL) return Promise.resolve();
+    if (this.jsLoadPromise) return this.jsLoadPromise;
+    this.jsLoadPromise = (async () => {
       const byOpdUnitJab = new Map<string, string>();
       const rows: any[] = await this.asnRepo.manager.query(
         `SELECT opd_id, unit_id, jabatan_id, id FROM jabatan_satuan`
@@ -289,8 +312,12 @@ export class SimpegService implements OnModuleInit {
         byOpdUnitJab.set(`${r.opd_id}||${r.unit_id}||${r.jabatan_id}`, r.id);
       }
       this.jsCache = { byOpdUnitJab, loadedAt: Date.now() };
+      this.jsLoadPromise = null;
     })();
+    return this.jsLoadPromise;
   }
+
+  private jsLoadPromise: Promise<void> | null = null;
 
   /** v2.7: Flush antrean auto-seed simeg_map (dipanggil worker tiap batch selesai). */
   async flushSeedQueue(): Promise<number> {
@@ -298,7 +325,7 @@ export class SimpegService implements OnModuleInit {
     const items = this.seedQueue.splice(0, this.seedQueue.length);
     const seen = new Set<string>();
     const uniq = items.filter((i) => {
-      const k = `${i.kind}||${i.simegId}`;
+      const k = `${i.kind}||${String(i.simegId).toLowerCase()}`;
       if (seen.has(k)) return false;
       seen.add(k);
       return true;
@@ -312,7 +339,7 @@ export class SimpegService implements OnModuleInit {
            ON CONFLICT(kind, simeg_id) DO UPDATE SET
              sipeka_id=COALESCE(simeg_map.sipeka_id, EXCLUDED.sipeka_id),
              sumber=CASE WHEN simeg_map.sumber='manual' THEN 'manual' ELSE EXCLUDED.sumber END`,
-          [it.kind, it.simegId, it.sipekaId, it.nama]
+          [it.kind, String(it.simegId).toLowerCase(), it.sipekaId, it.nama]
         );
         n++;
       } catch { /* ignore */ }
@@ -348,26 +375,52 @@ export class SimpegService implements OnModuleInit {
     return 58;
   }
 
+  /** Parse tanggal Simegilan: dukung DD-MM-YYYY, YYYY-MM-DD, ISO datetime. */
+  private parseTanggal(v: any): Date | null {
+    if (!v) return null;
+    const s = String(v).trim();
+    const m = s.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+    if (m) {
+      const d = new Date(`${m[3]}-${m[2]}-${m[1]}T00:00:00Z`);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
   /** Import or update ASN dari response data-utama SimPEG */
   private async upsertAsn(nip: string, du: any): Promise<Asn> {
-    const { jsId, note, audit } = await this.resolveJsIdV2(du);
+    const { jsId, note, unitId: resolvedUnitId, audit } = await this.resolveJsIdV2(du);
     const jabatanNama = du.jabatannama || du.jabatan_nama || '';
     const bup = await this.hitungBup(jabatanNama, jsId);
 
-    // Parse & validate dates safely
+    // Unit ASN: dari resolve, fallback unit slot (bila slot level OPD)
+    let unitId: string | null = resolvedUnitId;
+    if (!unitId && jsId) {
+      const u: any[] = await this.asnRepo.manager.query(
+        `SELECT unit_id FROM jabatan_satuan WHERE id=$1`, [jsId]
+      );
+      unitId = u[0]?.unit_id || null;
+    }
+    const mappingStatus = jsId
+      ? (note === 'id-map' ? 'linked' : 'auto')
+      : (note === 'unit-unresolved' ? 'review' : 'exception');
+    const matchSource = note === 'id-map' ? 'tier1-id'
+      : note === 'exact-name-fallback' ? 'tier4-name'
+      : note === 'unit-unresolved' ? 'no-unit'
+      : 'manual-required';
+
+    // Parse & validate dates safely (DD-MM-YYYY didukung)
     const tglLahir = du.tgllahir || du.tgl_lahir || null;
-    const tglLahirDate = tglLahir ? new Date(tglLahir) : null;
-    const validTglLahir = tglLahirDate && !isNaN(tglLahirDate.getTime())
-      ? tglLahirDate.toISOString().slice(0, 10)
-      : null;
+    const tglLahirDate = this.parseTanggal(tglLahir);
+    const validTglLahir = tglLahirDate ? tglLahirDate.toISOString().slice(0, 10) : null;
 
     let tmtPensiun: Date | null = null;
     if (du.tmtpensiun) {
-      const d = new Date(du.tmtpensiun);
-      if (!isNaN(d.getTime())) tmtPensiun = d;
+      tmtPensiun = this.parseTanggal(du.tmtpensiun);
     } else if (validTglLahir && tglLahirDate) {
-      const d = new Date(tglLahirDate);
-      d.setFullYear(d.getFullYear() + bup);
+      const d = new Date(`${validTglLahir}T00:00:00Z`);
+      d.setUTCFullYear(d.getUTCFullYear() + bup);
       if (!isNaN(d.getTime())) tmtPensiun = d;
     }
     const validTmtPensiun = tmtPensiun && !isNaN(tmtPensiun.getTime())
@@ -396,17 +449,20 @@ export class SimpegService implements OnModuleInit {
       tgl_lahir: validTglLahir,
       tmt_pensiun: validTmtPensiun,
       jabatan_satuan_id: jsId,
+      unit_id: unitId,
+      mapping_status: mappingStatus,
+      match_source: matchSource,
       bup_umur: bup,
       raw_data: this.redactPii(du),
       match_note: note,
       sync_status: jsId ? 'synced' : 'enrich-needed',
-      // audit ID Simegilan
-      simeg_jabatan_id: audit.simegJabatanId,
-      simeg_unor_id: audit.simegUnorId,
-      simeg_unorinduk_id: audit.simegUnorindukId,
-      jabatan_simeg_id: audit.simegJabatanId,
-      unor_simeg_id: audit.simegUnorId,
-      unorinduk_simeg_id: audit.simegUnorindukId,
+      // audit ID Simegilan (dinormalisasi lowercase)
+      simeg_jabatan_id: audit.simegJabatanId ? String(audit.simegJabatanId).toLowerCase() : null,
+      simeg_unor_id: audit.simegUnorId ? String(audit.simegUnorId).toLowerCase() : null,
+      simeg_unorinduk_id: audit.simegUnorindukId ? String(audit.simegUnorindukId).toLowerCase() : null,
+      jabatan_simeg_id: audit.simegJabatanId ? String(audit.simegJabatanId).toLowerCase() : null,
+      unor_simeg_id: audit.simegUnorId ? String(audit.simegUnorId).toLowerCase() : null,
+      unorinduk_simeg_id: audit.simegUnorindukId ? String(audit.simegUnorindukId).toLowerCase() : null,
     };
 
     if (existing.length) {
@@ -415,14 +471,16 @@ export class SimpegService implements OnModuleInit {
          jabatan_nama=$6, tgl_lahir=$7, tmt_pensiun=$8, jabatan_satuan_id=$9,
          bup_umur=$10, raw_data=$11, match_note=$12, sync_status=$13,
          jabatan_simeg_id=$14, unor_simeg_id=$15, unorinduk_simeg_id=$16,
+         unit_id=$17, mapping_status=$18, match_source=$19,
          last_synced_at=NOW(), updated_at=NOW()
-         WHERE nip=$17`,
+         WHERE nip=$20`,
         [
           record.nama, record.jenis, record.jenis_jabatan, record.unor_nama, record.unor_induk_nama,
           record.jabatan_nama, record.tgl_lahir, record.tmt_pensiun,
           record.jabatan_satuan_id, record.bup_umur, JSON.stringify(record.raw_data),
           record.match_note, record.sync_status,
           record.jabatan_simeg_id, record.unor_simeg_id, record.unorinduk_simeg_id,
+          record.unit_id, record.mapping_status, record.match_source,
           nip
         ]
       );
@@ -431,14 +489,16 @@ export class SimpegService implements OnModuleInit {
         `INSERT INTO asn(nip, nama, jenis, jenis_jabatan, unor_nama, unor_induk_nama, jabatan_nama,
          tgl_lahir, tmt_pensiun, jabatan_satuan_id, bup_umur, raw_data,
          match_note, sync_status, jabatan_simeg_id, unor_simeg_id, unorinduk_simeg_id,
+         unit_id, mapping_status, match_source,
          last_synced_at, created_at, updated_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,NOW(),NOW(),NOW())`,
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW(),NOW(),NOW())`,
         [
           nip, record.nama, record.jenis, record.jenis_jabatan, record.unor_nama, record.unor_induk_nama,
           record.jabatan_nama, record.tgl_lahir, record.tmt_pensiun,
           record.jabatan_satuan_id, record.bup_umur, JSON.stringify(record.raw_data),
           record.match_note, record.sync_status,
-          record.jabatan_simeg_id, record.unor_simeg_id, record.unorinduk_simeg_id
+          record.jabatan_simeg_id, record.unor_simeg_id, record.unorinduk_simeg_id,
+          record.unit_id, record.mapping_status, record.match_source
         ]
       );
     }
@@ -555,20 +615,34 @@ export class SimpegService implements OnModuleInit {
     return rows;
   }
 
-  /** Assign manual: set jabatan_satuan_id untuk NIP tertentu. v2.7: audit log. */
+  /** Assign manual: set jabatan_satuan_id untuk NIP tertentu. v2.7: audit log.
+   *  Guardrail: unit_id mengikuti slot; slot ABK=0 ditandai review. */
   async assignJabatan(nip: string, jabatanSatuanId: string, userId?: string) {
     const prev: any[] = await this.asnRepo.manager.query(
-      `SELECT jabatan_satuan_id FROM asn WHERE nip=$1`, [nip]
+      `SELECT jabatan_satuan_id, unit_id FROM asn WHERE nip=$1`, [nip]
     );
-    const before = prev.length ? { jabatanSatuanId: prev[0].jabatan_satuan_id } : null;
+    if (!prev.length) throw new BadGatewayException('NIP tidak ditemukan');
+    const slot: any[] = await this.asnRepo.manager.query(
+      `SELECT id, unit_id, opd_id, abk FROM jabatan_satuan WHERE id=$1`, [jabatanSatuanId]
+    );
+    if (!slot.length) throw new BadGatewayException('Jabatan satuan tidak ditemukan');
+    const s = slot[0];
+    const before = { jabatanSatuanId: prev[0].jabatan_satuan_id, unitId: prev[0].unit_id };
+    const status = (s.abk ?? 0) === 0 ? 'review' : 'linked';
+    if (status === 'review') {
+      this.logger.warn(`assignJabatan ${nip} ke slot ABK=0 (${jabatanSatuanId}) — ditandai review`);
+    }
     const updated: any[] = await this.asnRepo.manager.query(
-      `UPDATE asn SET jabatan_satuan_id=$1, match_note='manual', sync_status='assigned', updated_at=NOW()
-       WHERE nip=$2 RETURNING nip`,
-      [jabatanSatuanId, nip]
+      `UPDATE asn SET jabatan_satuan_id=$1, unit_id=$2, match_note='manual',
+       mapping_status=$3, match_source='manual', sync_status='assigned', updated_at=NOW()
+       WHERE nip=$4 RETURNING nip`,
+      [jabatanSatuanId, s.unit_id, status, nip]
     );
     if (!updated.length) throw new BadGatewayException('NIP tidak ditemukan');
-    await this.logAudit(userId || null, 'assignJabatan', 'asn', nip, before, { jabatanSatuanId });
-    return { ok: true, nip };
+    await this.logAudit(userId || null, 'assignJabatan', 'asn', nip, before, {
+      jabatanSatuanId, unitId: s.unit_id, opdId: s.opd_id, abk: s.abk, mappingStatus: status,
+    });
+    return { ok: true, nip, mappingStatus: status };
   }
 
   /** Ringkasan: jumlah ASN, unmatched, terakhir sync */
@@ -667,6 +741,78 @@ export class SimpegService implements OnModuleInit {
     if (!del.length) throw new BadRequestException('Mapping tidak ditemukan');
     await this.logAudit(userId || null, 'deleteJabatanMap', 'jabatan_mapping', id, beforeRow[0] || null, null);
     return { ok: true, id };
+  }
+
+  /**
+   * Laporan kesehatan mapping (view mapping_health, migration 0037):
+   * coverage per OPD — ASN terlink, slot ABK=0 terisi, slot melebihi ABK,
+   * ASN tanpa tanggal/pensiun, exception/review; plus konsentrasi anomali
+   * (slot dengan ASN terbanyak) dan ASN unlinked global.
+   */
+  async mappingHealth() {
+    const perOpd: any[] = await this.jsRepo.manager.query(
+      `SELECT * FROM mapping_health ORDER BY asn_di_unit_opd DESC`
+    );
+    const globalR: any[] = await this.jsRepo.manager.query(`
+      SELECT
+        count(*) total_asn,
+        count(*) FILTER (WHERE jabatan_satuan_id IS NULL) asn_unlinked,
+        count(*) FILTER (WHERE tgl_lahir IS NULL) asn_tgl_null,
+        count(*) FILTER (WHERE tmt_pensiun IS NULL) asn_pensiun_null,
+        count(*) FILTER (WHERE mapping_status = 'exception') asn_exception,
+        count(*) FILTER (WHERE mapping_status = 'review') asn_review,
+        count(*) FILTER (WHERE mapping_status = 'linked') asn_linked
+      FROM asn`);
+    const topSlots: any[] = await this.jsRepo.manager.query(`
+      SELECT o.nama AS opd_nama, u.nama AS unit_nama, j.nama AS jabatan_nama,
+             js.abk, count(a.nip) AS asn_n
+      FROM asn a
+      JOIN jabatan_satuan js ON js.id = a.jabatan_satuan_id
+      JOIN opd o ON o.id = js.opd_id
+      LEFT JOIN unit u ON u.id = js.unit_id
+      JOIN jabatan j ON j.id = js.jabatan_id
+      GROUP BY o.nama, u.nama, j.nama, js.abk
+      ORDER BY asn_n DESC
+      LIMIT 20`);
+    const byStatus: any[] = await this.jsRepo.manager.query(
+      `SELECT coalesce(mapping_status, '(null)') AS status, count(*) c FROM asn GROUP BY 1 ORDER BY c DESC`
+    );
+    const g = globalR[0] || {};
+    return {
+      generatedAt: new Date().toISOString(),
+      global: {
+        totalAsn: parseInt(g.total_asn || 0),
+        linked: parseInt(g.asn_linked || 0),
+        unlinked: parseInt(g.asn_unlinked || 0),
+        tglLahirNull: parseInt(g.asn_tgl_null || 0),
+        pensiunNull: parseInt(g.asn_pensiun_null || 0),
+        exception: parseInt(g.asn_exception || 0),
+        review: parseInt(g.asn_review || 0),
+        byStatus: byStatus.map((r: any) => ({ status: r.status, count: parseInt(r.c) })),
+      },
+      perOpd: perOpd.map((r: any) => ({
+        opdId: r.opd_id,
+        opdNama: r.opd_nama,
+        totalUnit: parseInt(r.total_unit || 0),
+        totalSlot: parseInt(r.total_slot || 0),
+        slotAbk0: parseInt(r.slot_abk0 || 0),
+        slotAbk0Terisi: parseInt(r.slot_abk0_terisi || 0),
+        slotMelebihiAbk: parseInt(r.slot_melebihi_abk || 0),
+        asnTerlink: parseInt(r.asn_terlink || 0),
+        asnDiUnitOpd: parseInt(r.asn_di_unit_opd || 0),
+        asnTglLahirNull: parseInt(r.asn_tgl_lahir_null || 0),
+        asnPensiunNull: parseInt(r.asn_pensiun_null || 0),
+        asnException: parseInt(r.asn_exception || 0),
+        asnReview: parseInt(r.asn_review || 0),
+      })),
+      topSlots: topSlots.map((r: any) => ({
+        opdNama: r.opd_nama,
+        unitNama: r.unit_nama,
+        jabatanNama: r.jabatan_nama,
+        abk: r.abk != null ? parseInt(r.abk) : null,
+        asn: parseInt(r.asn_n || 0),
+      })),
+    };
   }
 
   async coverage() {

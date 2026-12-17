@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState, useEffect } from 'react';
 import api from '../lib/api';
+import type { UseQueryResult } from '@tanstack/react-query';
 import type { PlanningYear, PlanningOpd, PlanningDetailResponse, UserRecord, SimpegStatus, SimpegQueueStatus, SimpegProgress, SimpegResultRow, SimpegEnrichScope, SimpegRateLimitStatus, PlanningGroupOrder } from '../lib/types';
 
 export function useOpds() {
@@ -48,6 +50,164 @@ export function usePlanningDetail(
     // v3.3: saat pindah halaman agregat, tampilkan data lama dulu (tanpa flicker).
     placeholderData: (prev: PlanningDetailResponse | undefined) => prev,
   });
+}
+
+// Progress tracking for large OPDs
+export interface ProgressStatus {
+  progress: number;
+  stage: string;
+  total?: number;
+  current?: number;
+}
+
+export type UsePlanningDetailWithProgressResult = UseQueryResult<PlanningDetailResponse, Error> & {
+  progress: ProgressStatus | null;
+  isLargeOpd: boolean;
+};
+
+export function usePlanningDetailWithProgress(
+  tahun: number | null,
+  opdId: string | null,
+  page = 0,
+  limit = 0
+): UsePlanningDetailWithProgressResult {
+  const [progress, setProgress] = useState<ProgressStatus | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [isPolling, setIsPolling] = useState(false);
+  const [simulatedProgress, setSimulatedProgress] = useState<ProgressStatus | null>(null);
+
+  // Check if OPD is large
+  const { data: largeCheck } = useQuery({
+    queryKey: ['planning-large-check', tahun, opdId],
+    queryFn: async (): Promise<{ isLarge: boolean }> => {
+      if (!tahun || !opdId) return { isLarge: false };
+      const { data } = await api.get(`/planning/${tahun}/detail/is-large/${opdId}`);
+      return data;
+    },
+    enabled: !!tahun && !!opdId,
+    staleTime: 1000 * 60 * 10, // 10 minutes
+  });
+
+  const isLargeOpd = largeCheck?.isLarge ?? false;
+
+  // Fetch detail - with progress tracking for large OPDs, without for small ones
+  const detailQuery = useQuery({
+    queryKey: ['planning-detail-progress', tahun, opdId, page, limit],
+    queryFn: async (): Promise<PlanningDetailResponse> => {
+      if (!tahun || !opdId) throw new Error('Missing params');
+      
+      const qs = new URLSearchParams();
+      if (opdId) qs.set('opd', opdId);
+      if (page > 0 && limit > 0) {
+        qs.set('page', String(page));
+        qs.set('limit', String(limit));
+      }
+      
+      // For large OPDs, add jobId for progress tracking
+      if (isLargeOpd) {
+        const newJobId = `planning:${opdId}:${tahun}:${Date.now()}`;
+        setJobId(newJobId);
+        qs.set('jobId', newJobId);
+        setIsPolling(true);
+        setProgress({ progress: 0, stage: 'Inisialisasi' });
+        
+        const { data } = await api.get(`/planning/${tahun}/detail?${qs.toString()}`);
+        return data;
+      } else {
+        // For small OPDs, start simulated progress
+        setSimulatedProgress({ progress: 0, stage: 'Memuat data...' });
+        // Animate progress: 0 -> 30 -> 60 -> 90 -> 100
+        const stages = [
+          { progress: 10, stage: 'Memuat struktur organisasi...' },
+          { progress: 30, stage: 'Memuat data jabatan...' },
+          { progress: 50, stage: 'Menghitung bezetting...' },
+          { progress: 70, stage: 'Menghitung pensiun & kebutuhan...' },
+          { progress: 90, stage: 'Menyusun tampilan...' },
+          { progress: 100, stage: 'Selesai' },
+        ];
+        let stageIndex = 0;
+        const simulateInterval = setInterval(() => {
+          if (stageIndex < stages.length) {
+            setSimulatedProgress(stages[stageIndex]);
+            stageIndex++;
+          } else {
+            clearInterval(simulateInterval);
+          }
+        }, 200); // Fast simulation for small OPDs
+        
+        // Cleanup on unmount or when query completes
+        return new Promise((resolve, reject) => {
+          api.get(`/planning/${tahun}/detail?${qs.toString()}`)
+            .then(({ data }) => {
+              clearInterval(simulateInterval);
+              setSimulatedProgress({ progress: 100, stage: 'Selesai' });
+              resolve(data);
+            })
+            .catch((err) => {
+              clearInterval(simulateInterval);
+              setSimulatedProgress(null);
+              reject(err);
+            });
+        }) as Promise<PlanningDetailResponse>;
+      }
+    },
+    enabled: !!tahun && !!opdId,
+    staleTime: 30000,
+    refetchOnWindowFocus: false,
+    placeholderData: (prev: PlanningDetailResponse | undefined) => prev,
+  });
+
+  // Poll progress for large OPDs
+  useEffect(() => {
+    if (!isLargeOpd || !jobId || !isPolling) return;
+    
+    let mounted = true;
+    const pollInterval = 500; // ms
+
+    const poll = async () => {
+      try {
+        const { data } = await api.get(`/planning/${tahun}/detail/progress/${jobId}`);
+        if (mounted && data) {
+          setProgress({
+            progress: data.progress ?? 0,
+            stage: data.stage || 'unknown',
+            total: data.total,
+            current: data.current,
+          });
+          
+          if (data.progress >= 100 || data.stage === 'complete') {
+            setIsPolling(false);
+            // Wait a bit then refetch detail to get fresh data
+            setTimeout(() => {
+              detailQuery.refetch();
+            }, 300);
+          }
+        }
+      } catch (e) {
+        // Ignore polling errors
+      }
+    };
+
+    const interval = setInterval(poll, pollInterval);
+    poll(); // Initial poll
+    
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+    };
+  }, [isLargeOpd, jobId, isPolling, tahun, detailQuery]);
+
+  // Determine which progress to use
+  const activeProgress = isLargeOpd ? progress : simulatedProgress;
+
+  // Return combined state with consistent type
+  return {
+    ...detailQuery,
+    data: detailQuery.data,
+    isLoading: detailQuery.isLoading || isPolling,
+    progress: activeProgress,
+    isLargeOpd,
+  } as UsePlanningDetailWithProgressResult;
 }
 
 // ------------------------------------------------------------------
@@ -153,6 +313,21 @@ export function useUnlockOpd() {
   });
 }
 
+/** Submit usulan ke unit induk (role unit: upt_kesehatan, operator_pendidikan) */
+export function useSubmitPlanning() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ tahun, opdId, items }: { tahun: number; opdId: string; items: SaveItem[] }) => {
+      const { data } = await api.post(`/usulan/${tahun}/kirim`, { items });
+      return { data, tahun, opdId };
+    },
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ['planning-detail', vars.tahun, vars.opdId] });
+      qc.invalidateQueries({ queryKey: ['usulan'] });
+    },
+  });
+}
+
 export function useFinalize() {
   const qc = useQueryClient();
   return useMutation({
@@ -166,6 +341,36 @@ export function useCreateYear() {
   return useMutation({
     mutationFn: (tahun: number) => api.post('/planning/years', { tahun }).then((r) => r.data),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['planning-years'] }),
+  });
+}
+
+/** v3.6: atur jadwal edit/kirim per tahun perencanaan (admin). Nilai kosong/null = tanpa batas. */
+export function useUpdateJadwal() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      tahun,
+      jadwal,
+    }: {
+      tahun: number;
+      jadwal: { editMulai: string | null; editSelesai: string | null; kirimMulai: string | null; kirimSelesai: string | null };
+    }) => api.patch(`/planning/${tahun}/jadwal`, jadwal).then((r) => r.data),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ['planning-years'] });
+      qc.invalidateQueries({ queryKey: ['planning-detail', vars.tahun] });
+    },
+  });
+}
+
+/** Scope options untuk admin create user (uptUnits, kecamatanList, smpUnits) */
+export function useScopeOptions() {
+  return useQuery({
+    queryKey: ['scope-options'],
+    queryFn: async () => {
+      const { data } = await api.get('/users/scope-options');
+      return data as { uptUnits: any[]; kecamatanList: string[]; smpUnits: any[] };
+    },
+    staleTime: 1000 * 60 * 10,
   });
 }
 

@@ -23,6 +23,18 @@ export class JwtAuthGuard implements CanActivate {
     }
   }
 
+  // Ambil konteks user langsung dari DB per request: status aktif + scope.
+  // Token user yang baru dinonaktifkan admin langsung tidak berlaku (bukan menunggu 15 menit).
+  private async fetchUserContext(userId: string): Promise<{ aktif: boolean; scopeUnitId: string | null; scopeKecamatan: string | null }> {
+    const rows: any[] = await this.ds.query(
+      `SELECT aktif, scope_unit_id, scope_kecamatan FROM users WHERE id=$1`, [userId]
+    );
+    if (rows[0]) {
+      return { aktif: rows[0].aktif === true, scopeUnitId: rows[0].scope_unit_id, scopeKecamatan: rows[0].scope_kecamatan };
+    }
+    return { aktif: false, scopeUnitId: null, scopeKecamatan: null };
+  }
+
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const isPublic = this.reflector.getAllAndOverride<boolean>('isPublic', [ctx.getHandler(), ctx.getClass()]);
     if (isPublic) return true;
@@ -40,9 +52,20 @@ export class JwtAuthGuard implements CanActivate {
     try {
       const payload = this.jwt.verify(token);
       const user: any = { id: payload.sub, role: payload.role, username: payload.username };
-      if (user.role === 'operator') {
+      
+      // Semua role operator mendapat opdIds
+      if (['operator', 'upt_kesehatan', 'operator_pendidikan'].includes(user.role)) {
         user.opdIds = await this.fetchOpdIds(payload.sub);
       }
+      
+      // Status aktif + scope selalu dari DB (token lama user nonaktif langsung mati).
+      const ctxUser = await this.fetchUserContext(payload.sub);
+      if (!ctxUser.aktif) throw new UnauthorizedException('Akun nonaktif');
+      if (['upt_kesehatan', 'operator_pendidikan'].includes(user.role)) {
+        user.scopeUnitId = ctxUser.scopeUnitId;
+        user.scopeKecamatan = ctxUser.scopeKecamatan;
+      }
+      
       req.user = user;
       return true;
     } catch {
