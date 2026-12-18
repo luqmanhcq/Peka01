@@ -5,6 +5,7 @@ import {
   UsersRound,
   ClipboardList,
   FileText,
+  FileSpreadsheet,
   type LucideIcon,
 } from 'lucide-react';
 import React from 'react';
@@ -20,6 +21,7 @@ export interface NavItem {
   icon: LucideIcon;
   hash: string;
   adminOnly?: boolean;
+  operatorOnly?: boolean;
   unitOperatorOnly?: boolean;
 }
 
@@ -27,6 +29,8 @@ const navItems: NavItem[] = [
   { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, hash: '#/' },
   { key: 'mapping', label: 'Mapping Manual', icon: Waypoints, hash: '#/mapping', adminOnly: true },
   { key: 'users', label: 'Pengguna', icon: UsersRound, hash: '#/users', adminOnly: true },
+  { key: 'dokumen', label: 'Dokumen', icon: FileText, hash: '#/dokumen', operatorOnly: true },
+  { key: 'rekap', label: 'Rekap', icon: FileSpreadsheet, hash: '#/rekap', operatorOnly: true },
 ];
 
 export function Sidebar({ onNavigate, current }: {
@@ -35,8 +39,13 @@ export function Sidebar({ onNavigate, current }: {
 }) {
   const role = useAuthStore((s) => s.user?.role);
   const isAdmin = role === 'admin';
+  const isOperator = role === 'operator';
   const isUnitOperator = role === 'upt_kesehatan' || role === 'operator_pendidikan';
-  const items = navItems.filter((i) => (!i.adminOnly || isAdmin) && (!i.unitOperatorOnly || isUnitOperator));
+  const items = navItems.filter((i) =>
+    (!i.adminOnly || isAdmin) &&
+    (!i.operatorOnly || isOperator || isAdmin) &&
+    (!i.unitOperatorOnly || isUnitOperator)
+  );
   const activeKey = current.page === 'planning' ? 'planning' : current.page;
 
   // Type guard for routes with tahun
@@ -118,6 +127,61 @@ export function Sidebar({ onNavigate, current }: {
             {React.createElement(usulanIcon, { className: "h-[18px] w-[18px] shrink-0", strokeWidth: 1.75 })}
             {usulanLabel} {current.tahun}
           </button>
+        )}
+
+        {current.page === 'dokumen' && hasTahun(current) && (
+          <button
+            type="button"
+            onClick={() => onNavigate(`#/dokumen/${current.tahun}`)}
+            className={cn(
+              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm',
+              'bg-primary/10 font-medium text-[#1683d6]'
+            )}
+          >
+            <FileText className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} />
+            Dokumen {current.tahun}
+          </button>
+        )}
+
+        {current.page === 'rekap' && hasTahun(current) && (
+          <button
+            type="button"
+            onClick={() => onNavigate(`#/rekap/${current.tahun}`)}
+            className={cn(
+              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm',
+              'bg-primary/10 font-medium text-[#1683d6]'
+            )}
+          >
+            <FileSpreadsheet className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} />
+            Rekap {current.tahun}
+          </button>
+        )}
+
+        {current.page === 'planning' && hasTahun(current) && (
+          <>
+            <button
+              type="button"
+              onClick={() => onNavigate(`#/dokumen/${current.tahun}`)}
+              className={cn(
+                'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors',
+                'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              )}
+            >
+              <FileText className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} />
+              Dokumen {current.tahun}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate(`#/rekap/${current.tahun}`)}
+              className={cn(
+                'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors',
+                'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              )}
+            >
+              <FileSpreadsheet className="h-[18px] w-[18px] shrink-0" strokeWidth={1.75} />
+              Rekap {current.tahun}
+            </button>
+          </>
         )}
       </nav>
 
