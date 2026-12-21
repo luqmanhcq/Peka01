@@ -30,7 +30,6 @@ const navItems: NavItem[] = [
   { key: 'mapping', label: 'Mapping Manual', icon: Waypoints, hash: '#/mapping', adminOnly: true },
   { key: 'users', label: 'Pengguna', icon: UsersRound, hash: '#/users', adminOnly: true },
   { key: 'dokumen', label: 'Dokumen', icon: FileText, hash: '#/dokumen', operatorOnly: true },
-  { key: 'rekap', label: 'Rekap', icon: FileSpreadsheet, hash: '#/rekap', operatorOnly: true },
 ];
 
 export function Sidebar({ onNavigate, current }: {
